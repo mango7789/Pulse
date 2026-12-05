@@ -7,6 +7,18 @@ enum TooltipPlacement {
     case belowCursorCentered
 }
 
+struct TooltipDetailLine {
+    let text: String
+    let color: NSColor?
+    let bold: Bool
+
+    init(_ text: String, color: NSColor? = nil, bold: Bool = false) {
+        self.text = text
+        self.color = color
+        self.bold = bold
+    }
+}
+
 /// Lightweight pure-AppKit borderless tooltip panel, unclipped by `NSPopover` bounds and costing ~0% SwiftUI layout overhead.
 @MainActor
 final class FloatingTooltip {
@@ -16,16 +28,20 @@ final class FloatingTooltip {
     private let bgView: NSView
     private let label: NSTextField
     private var currentOwnerID: String?
+    private var lastSignature: String = ""
 
     private init() {
         let lbl = NSTextField(labelWithString: "")
-        lbl.font = NSFont.monospacedDigitSystemFont(ofSize: 10.8, weight: .medium)
-        lbl.lineBreakMode = .byClipping
-        lbl.alignment = .center
+        lbl.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        lbl.maximumNumberOfLines = 0
+        lbl.lineBreakMode = .byWordWrapping
+        lbl.alignment = .left
+        lbl.allowsEditingTextAttributes = true
+        lbl.isSelectable = false
 
         let bg = NSView(frame: .zero)
         bg.wantsLayer = true
-        bg.layer?.cornerRadius = 6.5
+        bg.layer?.cornerRadius = 7.5
         bg.layer?.borderWidth = 1.0
         bg.addSubview(lbl)
 
@@ -55,43 +71,134 @@ final class FloatingTooltip {
         isDark: Bool,
         placement: TooltipPlacement = .cursorTopRight
     ) {
+        let sig = "plain|\(isDark)|\(text)"
         let winW: CGFloat
         let winH: CGFloat
 
-        if panel.isVisible && currentOwnerID == ownerID && label.stringValue == text {
+        if panel.isVisible && currentOwnerID == ownerID && lastSignature == sig {
             winW = panel.frame.width
             winH = panel.frame.height
         } else {
             currentOwnerID = ownerID
-            label.stringValue = text
-            label.sizeToFit()
+            lastSignature = sig
+            applyPanelChrome(isDark: isDark)
 
-            if isDark {
-                bgView.layer?.backgroundColor = NSColor(calibratedRed: 0.09, green: 0.13, blue: 0.21, alpha: 0.96).cgColor
-                bgView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-                label.textColor = NSColor(calibratedRed: 0.95, green: 0.96, blue: 0.98, alpha: 1.0)
-            } else {
-                bgView.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.97).cgColor
-                bgView.layer?.borderColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.16).cgColor
-                label.textColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
-            }
+            let primaryColor = primaryTextColor(isDark: isDark)
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 10.6, weight: .medium)
+            let attr = NSAttributedString(
+                string: text,
+                attributes: [
+                    .font: font,
+                    .foregroundColor: primaryColor
+                ]
+            )
+            label.attributedStringValue = attr
+            let measured = attr.boundingRect(
+                with: NSSize(width: 360, height: 400),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).size
 
-            let padX: CGFloat = 8.5
-            let padY: CGFloat = 4.0
-            let textSize = label.frame.size
-            winW = ceil(textSize.width + padX * 2)
-            winH = ceil(textSize.height + padY * 2)
+            let padX: CGFloat = 9.0
+            let padY: CGFloat = 5.0
+            let textW = ceil(measured.width)
+            let textH = ceil(measured.height)
+            winW = textW + padX * 2
+            winH = textH + padY * 2
 
             bgView.frame = NSRect(x: 0, y: 0, width: winW, height: winH)
-            label.frame = NSRect(
-                x: round((winW - textSize.width) / 2),
-                y: round((winH - textSize.height) / 2),
-                width: ceil(textSize.width),
-                height: ceil(textSize.height)
-            )
+            label.frame = NSRect(x: padX, y: padY, width: textW, height: textH)
             panel.setContentSize(NSSize(width: winW, height: winH))
         }
 
+        positionAndOrderFront(winW: winW, winH: winH, placement: placement)
+    }
+
+    func showLines(
+        _ lines: [TooltipDetailLine],
+        ownerID: String,
+        isDark: Bool,
+        placement: TooltipPlacement = .cursorTopRight
+    ) {
+        guard !lines.isEmpty else {
+            hide(ownerID: ownerID)
+            return
+        }
+        let sig = "rich|\(isDark)|" + lines.map { "\($0.bold ? 1 : 0):\($0.text)" }.joined(separator: "\n")
+        let winW: CGFloat
+        let winH: CGFloat
+
+        if panel.isVisible && currentOwnerID == ownerID && lastSignature == sig {
+            winW = panel.frame.width
+            winH = panel.frame.height
+        } else {
+            currentOwnerID = ownerID
+            lastSignature = sig
+            applyPanelChrome(isDark: isDark)
+
+            let defaultColor = primaryTextColor(isDark: isDark)
+            let para = NSMutableParagraphStyle()
+            para.lineSpacing = 2.5
+            para.alignment = .left
+
+            let full = NSMutableAttributedString()
+            for (idx, line) in lines.enumerated() {
+                if idx > 0 {
+                    full.append(NSAttributedString(string: "\n"))
+                }
+                let font = NSFont.monospacedDigitSystemFont(
+                    ofSize: idx == 0 ? 10.6 : 10.2,
+                    weight: line.bold ? .semibold : .medium
+                )
+                full.append(
+                    NSAttributedString(
+                        string: line.text,
+                        attributes: [
+                            .font: font,
+                            .foregroundColor: line.color ?? defaultColor,
+                            .paragraphStyle: para
+                        ]
+                    )
+                )
+            }
+
+            label.attributedStringValue = full
+            let measured = full.boundingRect(
+                with: NSSize(width: 360, height: 500),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).size
+
+            let padX: CGFloat = 9.5
+            let padY: CGFloat = 6.0
+            let textW = ceil(measured.width) + 2
+            let textH = ceil(measured.height) + 1
+            winW = textW + padX * 2
+            winH = textH + padY * 2
+
+            bgView.frame = NSRect(x: 0, y: 0, width: winW, height: winH)
+            label.frame = NSRect(x: padX, y: padY, width: textW, height: textH)
+            panel.setContentSize(NSSize(width: winW, height: winH))
+        }
+
+        positionAndOrderFront(winW: winW, winH: winH, placement: placement)
+    }
+
+    private func applyPanelChrome(isDark: Bool) {
+        if isDark {
+            bgView.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.12, blue: 0.20, alpha: 0.97).cgColor
+            bgView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        } else {
+            bgView.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.98).cgColor
+            bgView.layer?.borderColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.15).cgColor
+        }
+    }
+
+    private func primaryTextColor(isDark: Bool) -> NSColor {
+        isDark
+            ? NSColor(calibratedRed: 0.95, green: 0.96, blue: 0.98, alpha: 1.0)
+            : NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
+    }
+
+    private func positionAndOrderFront(winW: CGFloat, winH: CGFloat, placement: TooltipPlacement) {
         let mouse = NSEvent.mouseLocation
         var originX: CGFloat
         var originY: CGFloat
@@ -108,14 +215,13 @@ final class FloatingTooltip {
         if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main {
             let vf = screen.visibleFrame
             if originX + winW > vf.maxX - 6 {
-                originX = vf.maxX - winW - 6
+                originX = round(mouse.x - winW - 10)
             }
             if originX < vf.minX + 6 {
                 originX = vf.minX + 6
             }
-            // If top-right placement hits the macOS menu bar, flip cleanly below cursor instead of covering icons
             if originY + winH > vf.maxY - 4 {
-                originY = round(mouse.y - winH - 18)
+                originY = round(mouse.y - winH - 14)
             }
             if originY < vf.minY + 4 {
                 originY = vf.minY + 4
@@ -133,6 +239,7 @@ final class FloatingTooltip {
             return
         }
         currentOwnerID = nil
+        lastSignature = ""
         if panel.isVisible {
             panel.orderOut(nil)
         }

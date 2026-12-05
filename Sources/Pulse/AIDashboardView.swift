@@ -1,56 +1,176 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Precomputed AI Dashboard Snapshot (Off-Main-Thread, Zero UI Jank)
+// MARK: - High-Chroma Proportional GPT (Emerald) <-> Gemini (Violet) Color Mixer
+
+private enum AIProviderBlend {
+    static func nsEmerald(isDark: Bool) -> NSColor {
+        isDark
+            ? NSColor(calibratedRed: 0.133, green: 0.773, blue: 0.545, alpha: 1.0)
+            : NSColor(calibratedRed: 0.020, green: 0.588, blue: 0.412, alpha: 1.0)
+    }
+
+    static func nsViolet(isDark: Bool) -> NSColor {
+        isDark
+            ? NSColor(calibratedRed: 0.685, green: 0.545, blue: 0.990, alpha: 1.0)
+            : NSColor(calibratedRed: 0.545, green: 0.345, blue: 0.965, alpha: 1.0)
+    }
+
+    /// Blends GPT (Emerald) and Gemini (Violet) along a vibrant Emerald -> Teal -> Sapphire -> Indigo -> Violet curve
+    /// according to `geminiShare = gemini / (gpt + gemini)` in `[0, 1]` so midpoints never look muddy gray.
+    static func mixNSColor(gpt: Double, gemini: Double, isDark: Bool, defaultFilter: ProviderFilter = .all) -> NSColor {
+        let gVal = max(0, gpt)
+        let mVal = max(0, gemini)
+        let sum = gVal + mVal
+        if sum <= 0 {
+            switch defaultFilter {
+            case .gpt: return nsEmerald(isDark: isDark)
+            case .gemini: return nsViolet(isDark: isDark)
+            case .all, .claude:
+                return mixByRatio(0.5, isDark: isDark)
+            }
+        }
+        return mixByRatio(mVal / sum, isDark: isDark)
+    }
+
+    static func mixColor(gpt: Double, gemini: Double, isDark: Bool, defaultFilter: ProviderFilter = .all) -> Color {
+        Color(nsColor: mixNSColor(gpt: gpt, gemini: gemini, isDark: isDark, defaultFilter: defaultFilter))
+    }
+
+    static func mixByRatio(_ geminiRatio: Double, isDark: Bool) -> NSColor {
+        let t = max(0.0, min(1.0, geminiRatio))
+        let stops: [(r: CGFloat, g: CGFloat, b: CGFloat)] = isDark
+            ? [
+                (0.133, 0.773, 0.545), // 0.00 Pure GPT Emerald (#22C58B)
+                (0.120, 0.780, 0.760), // 0.25 Jade-Teal
+                (0.270, 0.640, 0.980), // 0.50 Balanced Azure-Indigo
+                (0.500, 0.560, 0.990), // 0.75 Periwinkle-Indigo
+                (0.685, 0.545, 0.990)  // 1.00 Pure Gemini Violet (#AF8BFC)
+            ]
+            : [
+                (0.020, 0.588, 0.412), // 0.00 Pure GPT Emerald (#059669)
+                (0.030, 0.580, 0.660), // 0.25 Deep Teal
+                (0.145, 0.440, 0.920), // 0.50 Balanced Royal Sapphire
+                (0.370, 0.360, 0.950), // 0.75 Vivid Indigo
+                (0.545, 0.345, 0.965)  // 1.00 Pure Gemini Violet (#8B58F6)
+            ]
+
+        let scaled = CGFloat(t) * CGFloat(stops.count - 1)
+        let idx = min(Int(scaled), stops.count - 2)
+        let frac = scaled - CGFloat(idx)
+        let a = stops[idx]
+        let b = stops[idx + 1]
+        return NSColor(
+            calibratedRed: a.r + (b.r - a.r) * frac,
+            green: a.g + (b.g - a.g) * frac,
+            blue: a.b + (b.b - a.b) * frac,
+            alpha: 1.0
+        )
+    }
+}
+
+// MARK: - Precomputed AI Dashboard Snapshot (Off-Main-Thread, Dual-Provider Split)
+
+private struct DualSplitValue: Sendable, Equatable {
+    var gpt: Double = 0
+    var gemini: Double = 0
+    var total: Double { gpt + gemini }
+}
 
 private struct AIModelRowData: Identifiable, Sendable {
     let id: String
     let provider: AIProvider
-    let model: String
+    let rawModel: String
+    let displayModel: String
     let tokens: Int
     let costUSD: Double
     let requests: Int
+}
+
+private struct ProjectDayBucket: Sendable {
+    var dateLabel: String
+    var gptTokens: Int = 0
+    var geminiTokens: Int = 0
+    var gptCostUSD: Double = 0
+    var geminiCostUSD: Double = 0
+    var requests: Int = 0
+
+    var totalTokens: Int { gptTokens + geminiTokens }
+    var totalCostUSD: Double { gptCostUSD + geminiCostUSD }
 }
 
 private struct AIProjectUsageRow: Identifiable, Sendable {
     let id: String
     let name: String
     let host: String?
-    let dominantProvider: AIProvider
     let providers: [AIProvider]
-    let tokens: Int
-    let costUSD: Double
-    let dailyTokens: [Int]
+    let gptTokens: Int
+    let geminiTokens: Int
+    let gptCostUSD: Double
+    let geminiCostUSD: Double
+    let requests: Int
+    let firstActiveAt: Date
+    let lastActiveAt: Date
+    let daily: [ProjectDayBucket]
+
+    var tokens: Int { gptTokens + geminiTokens }
+    var costUSD: Double { gptCostUSD + geminiCostUSD }
+}
+
+private struct HeatmapCellMetrics: Sendable {
+    var gptTokens: Double = 0
+    var geminiTokens: Double = 0
+    var gptRequests: Double = 0
+    var geminiRequests: Double = 0
+    var gptCost: Double = 0
+    var geminiCost: Double = 0
+
+    func pair(for metric: Int) -> DualSplitValue {
+        switch metric {
+        case 0: return DualSplitValue(gpt: gptTokens, gemini: geminiTokens)
+        case 1: return DualSplitValue(gpt: gptRequests, gemini: geminiRequests)
+        default: return DualSplitValue(gpt: gptCost, gemini: geminiCost)
+        }
+    }
 }
 
 private struct MultiMetricHeatmap: Sendable {
     var dayLabels: [String] = []
-    var tokensGrid: [[Double]] = []
-    var requestsGrid: [[Double]] = []
-    var costsGrid: [[Double]] = []
+    var cells: [[HeatmapCellMetrics]] = [] // [day][slot 0..<6]
     var maxTokens: Double = 0
     var maxRequests: Double = 0
     var maxCosts: Double = 0
-    var dayTokens: [Int] = []
-    var dayRequests: [Int] = []
-    var dayCosts: [Double] = []
+    var dayTokens: [DualSplitValue] = []
+    var dayRequests: [DualSplitValue] = []
+    var dayCosts: [DualSplitValue] = []
 }
 
 private struct AIDashboardComputed: Sendable {
     var inputTokens: Int = 0
     var outputTokens: Int = 0
     var cachedTokens: Int = 0
+    var gptInputTokens: Int = 0
+    var gptOutputTokens: Int = 0
+    var gptCachedTokens: Int = 0
+    var geminiInputTokens: Int = 0
+    var geminiOutputTokens: Int = 0
+    var geminiCachedTokens: Int = 0
+
     var totalTokens: Int = 0
     var requestCount: Int = 0
     var gptRequests: Int = 0
     var geminiRequests: Int = 0
+
     var estimatedCostUSD: Double = 0
+    var gptCostUSD: Double = 0
+    var geminiCostUSD: Double = 0
     var cacheSavedUSD: Double = 0
     var avgTPS: Double? = nil
 
-    var trendRequests: [Double] = []
-    var trendTokens: [Double] = []
-    var trendCosts: [Double] = []
+    var bucketLabels: [String] = []
+    var trendRequests: [DualSplitValue] = []
+    var trendTokens: [DualSplitValue] = []
+    var trendCosts: [DualSplitValue] = []
 
     var heatmap = MultiMetricHeatmap()
     var models: [AIModelRowData] = []
@@ -66,8 +186,10 @@ private struct AIDashboardComputed: Sendable {
         let now = Date()
         let cal = Calendar.current
         let today = cal.startOfDay(for: now)
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM/dd"
+        let dayFmt = DateFormatter()
+        dayFmt.dateFormat = "MM/dd"
+        let hourFmt = DateFormatter()
+        hourFmt.dateFormat = "HH:00"
 
         let bucketCount: Int
         let isHourlyTrend: Bool
@@ -83,12 +205,30 @@ private struct AIDashboardComputed: Sendable {
             isHourlyTrend = false
         }
 
-        var tReqs = Array(repeating: 0.0, count: bucketCount)
-        var tToks = Array(repeating: 0.0, count: bucketCount)
-        var tCosts = Array(repeating: 0.0, count: bucketCount)
+        var bLabels: [String] = []
+        bLabels.reserveCapacity(bucketCount)
+        if isHourlyTrend {
+            for i in 0..<bucketCount {
+                let hoursAgo = (bucketCount - 1) - i
+                let d = now.addingTimeInterval(-Double(hoursAgo) * 3600.0)
+                bLabels.append(hourFmt.string(from: d))
+            }
+        } else {
+            for i in 0..<bucketCount {
+                let d = cal.date(byAdding: .day, value: i - (bucketCount - 1), to: today) ?? today
+                bLabels.append(dayFmt.string(from: d))
+            }
+        }
+        out.bucketLabels = bLabels
+
+        var tReqs = Array(repeating: DualSplitValue(), count: bucketCount)
+        var tToks = Array(repeating: DualSplitValue(), count: bucketCount)
+        var tCosts = Array(repeating: DualSplitValue(), count: bucketCount)
 
         var calc = Pricing.Calculator()
         var totalCharge = Pricing.Charge()
+        var gptCharge = Pricing.Charge()
+        var geminiCharge = Pricing.Charge()
         var tpsSum = 0.0
         var tpsCount = 0
 
@@ -110,16 +250,24 @@ private struct AIDashboardComputed: Sendable {
             let host: String?
             let unassignedBucket: Int8
         }
+        let projStripDays = 18
+        let projDayLabels: [String] = (0..<projStripDays).map { i in
+            let d = cal.date(byAdding: .day, value: i - (projStripDays - 1), to: today) ?? today
+            return dayFmt.string(from: d)
+        }
+
         struct ProjAcc {
             var name: String
             var host: String?
             var gptTokens: Int = 0
             var geminiTokens: Int = 0
-            var totalTokens: Int = 0
-            var costUSD: Double = 0
-            var daily: [Int]
+            var gptCostUSD: Double = 0
+            var geminiCostUSD: Double = 0
+            var requests: Int = 0
+            var firstActiveAt: Date
+            var lastActiveAt: Date
+            var daily: [ProjectDayBucket]
         }
-        let projStripDays = 18
         var projMap: [ProjectGroupKey: ProjAcc] = [:]
         var projMetaCache: [Project: (name: String, base: String, isUnassigned: Bool)] = [:]
 
@@ -138,14 +286,24 @@ private struct AIDashboardComputed: Sendable {
             out.outputTokens += r.outputTokens
             out.cachedTokens += r.cachedTokens
             out.requestCount += r.requestCount
-            if r.provider == .gpt {
-                out.gptRequests += r.requestCount
-            } else if r.provider == .gemini {
-                out.geminiRequests += r.requestCount
-            }
 
             let charge = calc.charge(for: r)
             totalCharge.add(charge)
+
+            let isGPT = (r.provider == .gpt)
+            if isGPT {
+                out.gptRequests += r.requestCount
+                out.gptInputTokens += r.inputTokens
+                out.gptOutputTokens += r.outputTokens
+                out.gptCachedTokens += r.cachedTokens
+                gptCharge.add(charge)
+            } else if r.provider == .gemini {
+                out.geminiRequests += r.requestCount
+                out.geminiInputTokens += r.inputTokens
+                out.geminiOutputTokens += r.outputTokens
+                out.geminiCachedTokens += r.cachedTokens
+                geminiCharge.add(charge)
+            }
 
             if let tps = r.tps {
                 let samples = r.measuredRequestCount ?? r.requestCount
@@ -156,19 +314,23 @@ private struct AIDashboardComputed: Sendable {
             let epoch = r.timestamp.timeIntervalSince1970
             let (dayDiff, _) = dayDiffAndSlot(epoch)
 
+            let bucketIdx: Int?
             if isHourlyTrend {
                 let hoursAgo = Int(floor((nowEpoch - epoch) / 3600.0))
-                if hoursAgo >= 0 && hoursAgo < bucketCount {
-                    let idx = (bucketCount - 1) - hoursAgo
-                    tReqs[idx] += Double(r.requestCount)
-                    tToks[idx] += Double(r.totalTokens)
-                    tCosts[idx] += charge.usd
+                bucketIdx = (hoursAgo >= 0 && hoursAgo < bucketCount) ? ((bucketCount - 1) - hoursAgo) : nil
+            } else {
+                bucketIdx = (dayDiff >= 0 && dayDiff < bucketCount) ? ((bucketCount - 1) - dayDiff) : nil
+            }
+            if let idx = bucketIdx {
+                if isGPT {
+                    tReqs[idx].gpt += Double(r.requestCount)
+                    tToks[idx].gpt += Double(r.totalTokens)
+                    tCosts[idx].gpt += charge.usd
+                } else {
+                    tReqs[idx].gemini += Double(r.requestCount)
+                    tToks[idx].gemini += Double(r.totalTokens)
+                    tCosts[idx].gemini += charge.usd
                 }
-            } else if dayDiff >= 0 && dayDiff < bucketCount {
-                let idx = (bucketCount - 1) - dayDiff
-                tReqs[idx] += Double(r.requestCount)
-                tToks[idx] += Double(r.totalTokens)
-                tCosts[idx] += charge.usd
             }
 
             let mKey = ModelKey(provider: r.provider, model: r.model)
@@ -214,18 +376,32 @@ private struct AIDashboardComputed: Sendable {
             var pEntry = projMap[groupKey] ?? ProjAcc(
                 name: resolvedName,
                 host: r.host,
-                daily: Array(repeating: 0, count: projStripDays)
+                firstActiveAt: r.timestamp,
+                lastActiveAt: r.timestamp,
+                daily: projDayLabels.map { ProjectDayBucket(dateLabel: $0) }
             )
-            pEntry.totalTokens += r.totalTokens
-            pEntry.costUSD += charge.usd
-            if r.provider == .gpt {
+            pEntry.requests += r.requestCount
+            if r.timestamp < pEntry.firstActiveAt { pEntry.firstActiveAt = r.timestamp }
+            if r.timestamp > pEntry.lastActiveAt { pEntry.lastActiveAt = r.timestamp }
+
+            if isGPT {
                 pEntry.gptTokens += r.totalTokens
+                pEntry.gptCostUSD += charge.usd
             } else {
                 pEntry.geminiTokens += r.totalTokens
+                pEntry.geminiCostUSD += charge.usd
             }
 
             if dayDiff >= 0 && dayDiff < projStripDays {
-                pEntry.daily[(projStripDays - 1) - dayDiff] += r.totalTokens
+                let dIdx = (projStripDays - 1) - dayDiff
+                pEntry.daily[dIdx].requests += r.requestCount
+                if isGPT {
+                    pEntry.daily[dIdx].gptTokens += r.totalTokens
+                    pEntry.daily[dIdx].gptCostUSD += charge.usd
+                } else {
+                    pEntry.daily[dIdx].geminiTokens += r.totalTokens
+                    pEntry.daily[dIdx].geminiCostUSD += charge.usd
+                }
             }
             projMap[groupKey] = pEntry
         }
@@ -237,14 +413,12 @@ private struct AIDashboardComputed: Sendable {
 
         let labels: [String] = (0..<heatmapDays).map { i in
             let d = cal.date(byAdding: .day, value: i - (heatmapDays - 1), to: today) ?? today
-            return fmt.string(from: d)
+            return dayFmt.string(from: d)
         }
-        var tokGrid = Array(repeating: Array(repeating: 0.0, count: 6), count: heatmapDays)
-        var reqGrid = Array(repeating: Array(repeating: 0.0, count: 6), count: heatmapDays)
-        var costGrid = Array(repeating: Array(repeating: 0.0, count: 6), count: heatmapDays)
-        var dayToks = Array(repeating: 0, count: heatmapDays)
-        var dayReqs = Array(repeating: 0, count: heatmapDays)
-        var dayCosts = Array(repeating: 0.0, count: heatmapDays)
+        var cells = Array(repeating: Array(repeating: HeatmapCellMetrics(), count: 6), count: heatmapDays)
+        var dayToks = Array(repeating: DualSplitValue(), count: heatmapDays)
+        var dayReqs = Array(repeating: DualSplitValue(), count: heatmapDays)
+        var dayCosts = Array(repeating: DualSplitValue(), count: heatmapDays)
 
         var heatCalc = Pricing.Calculator()
         for r in allProviderRecords {
@@ -252,18 +426,40 @@ private struct AIDashboardComputed: Sendable {
             guard dayDiff >= 0 && dayDiff < heatmapDays else { continue }
             let dayIdx = (heatmapDays - 1) - dayDiff
             let usd = heatCalc.charge(for: r).usd
+            let tok = Double(r.totalTokens)
+            let req = Double(r.requestCount)
 
-            tokGrid[dayIdx][slot] += Double(r.totalTokens)
-            reqGrid[dayIdx][slot] += Double(r.requestCount)
-            costGrid[dayIdx][slot] += usd
+            if r.provider == .gpt {
+                cells[dayIdx][slot].gptTokens += tok
+                cells[dayIdx][slot].gptRequests += req
+                cells[dayIdx][slot].gptCost += usd
+                dayToks[dayIdx].gpt += tok
+                dayReqs[dayIdx].gpt += req
+                dayCosts[dayIdx].gpt += usd
+            } else {
+                cells[dayIdx][slot].geminiTokens += tok
+                cells[dayIdx][slot].geminiRequests += req
+                cells[dayIdx][slot].geminiCost += usd
+                dayToks[dayIdx].gemini += tok
+                dayReqs[dayIdx].gemini += req
+                dayCosts[dayIdx].gemini += usd
+            }
+        }
 
-            dayToks[dayIdx] += r.totalTokens
-            dayReqs[dayIdx] += r.requestCount
-            dayCosts[dayIdx] += usd
+        var maxTok = 0.0, maxReq = 0.0, maxCost = 0.0
+        for d in 0..<heatmapDays {
+            for s in 0..<6 {
+                let c = cells[d][s]
+                maxTok = max(maxTok, c.gptTokens + c.geminiTokens)
+                maxReq = max(maxReq, c.gptRequests + c.geminiRequests)
+                maxCost = max(maxCost, c.gptCost + c.geminiCost)
+            }
         }
 
         out.totalTokens = out.inputTokens + out.outputTokens
         out.estimatedCostUSD = totalCharge.usd
+        out.gptCostUSD = gptCharge.usd
+        out.geminiCostUSD = geminiCharge.usd
         out.cacheSavedUSD = totalCharge.savings / 1_000_000_000.0
         out.avgTPS = tpsCount > 0 ? (tpsSum / Double(tpsCount)) : nil
         out.trendRequests = tReqs
@@ -272,12 +468,10 @@ private struct AIDashboardComputed: Sendable {
 
         out.heatmap = MultiMetricHeatmap(
             dayLabels: labels,
-            tokensGrid: tokGrid,
-            requestsGrid: reqGrid,
-            costsGrid: costGrid,
-            maxTokens: tokGrid.flatMap { $0 }.max() ?? 0,
-            maxRequests: reqGrid.flatMap { $0 }.max() ?? 0,
-            maxCosts: costGrid.flatMap { $0 }.max() ?? 0,
+            cells: cells,
+            maxTokens: maxTok,
+            maxRequests: maxReq,
+            maxCosts: maxCost,
             dayTokens: dayToks,
             dayRequests: dayReqs,
             dayCosts: dayCosts
@@ -292,7 +486,8 @@ private struct AIDashboardComputed: Sendable {
                 AIModelRowData(
                     id: "\($0.provider.rawValue)::\($0.model)",
                     provider: $0.provider,
-                    model: $0.model,
+                    rawModel: $0.model,
+                    displayModel: compactModelDisplayName($0.model),
                     tokens: $0.tokens,
                     costUSD: $0.costUSD,
                     requests: $0.requests
@@ -301,11 +496,12 @@ private struct AIDashboardComputed: Sendable {
 
         out.projects = projMap
             .sorted {
-                if $0.value.totalTokens == $1.value.totalTokens { return $0.value.name < $1.value.name }
-                return $0.value.totalTokens > $1.value.totalTokens
+                let aTot = $0.value.gptTokens + $0.value.geminiTokens
+                let bTot = $1.value.gptTokens + $1.value.geminiTokens
+                if aTot == bTot { return $0.value.name < $1.value.name }
+                return aTot > bTot
             }
             .map { key, val in
-                let dominant: AIProvider = val.gptTokens > val.geminiTokens ? .gpt : .gemini
                 var ordered: [AIProvider] = []
                 if val.gptTokens >= val.geminiTokens {
                     if val.gptTokens > 0 { ordered.append(.gpt) }
@@ -314,20 +510,44 @@ private struct AIDashboardComputed: Sendable {
                     if val.geminiTokens > 0 { ordered.append(.gemini) }
                     if val.gptTokens > 0 { ordered.append(.gpt) }
                 }
-                if ordered.isEmpty { ordered = [dominant] }
+                if ordered.isEmpty { ordered = [val.gptTokens >= val.geminiTokens ? .gpt : .gemini] }
                 return AIProjectUsageRow(
                     id: "\(key.unassignedBucket)|\(key.host ?? "")|\(key.base)",
                     name: val.name,
                     host: val.host,
-                    dominantProvider: dominant,
                     providers: ordered,
-                    tokens: val.totalTokens,
-                    costUSD: val.costUSD,
-                    dailyTokens: val.daily
+                    gptTokens: val.gptTokens,
+                    geminiTokens: val.geminiTokens,
+                    gptCostUSD: val.gptCostUSD,
+                    geminiCostUSD: val.geminiCostUSD,
+                    requests: val.requests,
+                    firstActiveAt: val.firstActiveAt,
+                    lastActiveAt: val.lastActiveAt,
+                    daily: val.daily
                 )
             }
 
         return out
+    }
+
+    private static func compactModelDisplayName(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let slash = s.lastIndex(of: "/") {
+            s = String(s[s.index(after: slash)...])
+        }
+        let lower = s.lowercased()
+        for prefix in ["gemini-", "gpt-", "codex-"] {
+            if lower.hasPrefix(prefix) && s.count > prefix.count {
+                s = String(s.dropFirst(prefix.count))
+                break
+            }
+        }
+        for suffix in ["-preview", "-latest"] {
+            if s.lowercased().hasSuffix(suffix) && s.count > suffix.count {
+                s = String(s.dropLast(suffix.count))
+            }
+        }
+        return s
     }
 
     private static func looksLikeUUIDOrHash(_ text: String) -> Bool {
@@ -359,8 +579,13 @@ struct AIDashboardView: View {
         "\(engine.lastUpdated.timeIntervalSince1970)|\(engine.timeRange.rawValue)|\(engine.providerFilter.rawValue)|\(engine.customProjectNames.count)"
     }
 
-    private var chartAccent: Color {
-        engine.providerFilter == .gpt ? theme.emerald : theme.sky
+    private func blendedAccent(gpt: Double, gemini: Double) -> Color {
+        switch engine.providerFilter {
+        case .gpt: return theme.emerald
+        case .gemini: return theme.violet
+        case .all, .claude:
+            return AIProviderBlend.mixColor(gpt: gpt, gemini: gemini, isDark: theme.isDark, defaultFilter: .all)
+        }
     }
 
     var body: some View {
@@ -411,8 +636,15 @@ struct AIDashboardView: View {
             .animation(.easeOut(duration: 0.14), value: showServersPanel)
         }
         .onAppear { scheduleRecompute() }
-        .onChange(of: recomputeKey) { _, _ in scheduleRecompute() }
-        .onDisappear { computeTask?.cancel() }
+        .onChange(of: recomputeKey) { _, _ in
+            selectedHeatmapDay = nil
+            hoveredCell = nil
+            scheduleRecompute()
+        }
+        .onDisappear {
+            computeTask?.cancel()
+            FloatingTooltip.shared.hide()
+        }
     }
 
     private func scheduleRecompute() {
@@ -440,6 +672,8 @@ struct AIDashboardView: View {
             computed = result
         }
     }
+
+    // MARK: - Top Filter Toolbar
 
     private var toolbarSection: some View {
         HStack(spacing: 6) {
@@ -470,7 +704,7 @@ struct AIDashboardView: View {
                 AISegmentPill(title: "GPT", dotColor: theme.emerald, isActive: engine.providerFilter == .gpt, theme: theme, horizontalPadding: 9, verticalPadding: 4, fontSize: 10.5) {
                     engine.providerFilter = .gpt
                 }
-                AISegmentPill(title: "Gemini", dotColor: theme.sky, isActive: engine.providerFilter == .gemini, theme: theme, horizontalPadding: 9, verticalPadding: 4, fontSize: 10.5) {
+                AISegmentPill(title: "Gemini", dotColor: theme.violet, isActive: engine.providerFilter == .gemini, theme: theme, horizontalPadding: 9, verticalPadding: 4, fontSize: 10.5) {
                     engine.providerFilter = .gemini
                 }
             }
@@ -482,7 +716,7 @@ struct AIDashboardView: View {
             AIToolbarIconButton(
                 systemName: "server.rack",
                 isActive: showServersPanel,
-                activeTint: theme.sky,
+                activeTint: theme.violet,
                 badgeCount: enabledServers,
                 hasError: hasSyncError,
                 tooltip: hasSyncError ? "远端服务器存在同步异常 · 点击查看" : "远端 SSH 服务器同步（已启用 \(enabledServers) 台）",
@@ -494,8 +728,11 @@ struct AIDashboardView: View {
         .frame(height: 28)
     }
 
+    // MARK: - 3 Dual-Blended KPI Cards with Cursor Top-Right Breakdown Tooltip
+
     private func requestsKPICard(data: AIDashboardComputed) -> some View {
         let tpsText = AIFormatters.tps(data.avgTPS)
+        let cardAccent = blendedAccent(gpt: Double(data.gptRequests), gemini: Double(data.geminiRequests))
         return aiCard {
             HStack(spacing: 4) {
                 Text("请求数")
@@ -521,8 +758,9 @@ struct AIDashboardView: View {
 
             HStack(spacing: 4) {
                 if engine.providerFilter == .all {
-                    Text("GPT \(AIFormatters.tokens(data.gptRequests)) · Agy \(AIFormatters.tokens(data.geminiRequests))")
+                    Text("GPT \(AIFormatters.tokens(data.gptRequests)) · Gemini \(AIFormatters.tokens(data.geminiRequests))")
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 } else {
                     Text("曲线窗口 \(trendSpanHint)")
                 }
@@ -532,8 +770,26 @@ struct AIDashboardView: View {
             .monospacedDigit()
             .foregroundStyle(theme.text3)
 
-            MiniAreaSpark(values: data.trendRequests, color: chartAccent)
-                .frame(height: 18)
+            BlendedAreaSpark(
+                values: data.trendRequests,
+                labels: data.bucketLabels,
+                providerFilter: engine.providerFilter,
+                fallbackColor: cardAccent,
+                theme: theme,
+                ownerID: "ai.kpi.req",
+                formatValue: { v in "\(AIFormatters.tokens(Int(v.rounded()))) 次" }
+            )
+            .frame(height: 18)
+        }
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let loc):
+                if loc.y < 68 {
+                    showKPISummaryTooltip(kind: 0, data: data)
+                }
+            case .ended:
+                FloatingTooltip.shared.hide(ownerID: "ai.kpi.req.head")
+            }
         }
     }
 
@@ -541,6 +797,10 @@ struct AIDashboardView: View {
         let cachePct = data.inputTokens > 0
             ? Int(round(Double(data.cachedTokens) * 100.0 / Double(data.inputTokens)))
             : 0
+        let gptTok = Double(data.gptInputTokens + data.gptOutputTokens)
+        let gemTok = Double(data.geminiInputTokens + data.geminiOutputTokens)
+        let cardAccent = blendedAccent(gpt: gptTok, gemini: gemTok)
+
         return aiCard {
             HStack(spacing: 4) {
                 Text("Token 总量")
@@ -565,22 +825,43 @@ struct AIDashboardView: View {
                 .minimumScaleFactor(0.8)
 
             HStack(spacing: 3) {
-                Text("入 \(AIFormatters.tokens(data.inputTokens)) · 出 \(AIFormatters.tokens(data.outputTokens))")
+                Text("↑ \(AIFormatters.tokens(data.inputTokens)) · ↓ \(AIFormatters.tokens(data.outputTokens))")
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
             }
             .font(.system(size: 8.8))
             .monospacedDigit()
             .foregroundStyle(theme.text3)
 
-            MiniAreaSpark(values: data.trendTokens, color: chartAccent)
-                .frame(height: 18)
+            BlendedAreaSpark(
+                values: data.trendTokens,
+                labels: data.bucketLabels,
+                providerFilter: engine.providerFilter,
+                fallbackColor: cardAccent,
+                theme: theme,
+                ownerID: "ai.kpi.tok",
+                formatValue: { v in AIFormatters.tokens(Int(v.rounded())) }
+            )
+            .frame(height: 18)
+        }
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let loc):
+                if loc.y < 68 {
+                    showKPISummaryTooltip(kind: 1, data: data)
+                }
+            case .ended:
+                FloatingTooltip.shared.hide(ownerID: "ai.kpi.tok.head")
+            }
         }
     }
 
     private func costKPICard(data: AIDashboardComputed) -> some View {
         let avgReqCost = data.requestCount > 0 ? data.estimatedCostUSD / Double(data.requestCount) : 0
         let hasSavings = data.cacheSavedUSD >= 0.01
+        let cardAccent = blendedAccent(gpt: data.gptCostUSD, gemini: data.geminiCostUSD)
+
         return aiCard {
             HStack(spacing: 4) {
                 Text("等效费用")
@@ -612,9 +893,53 @@ struct AIDashboardView: View {
                 Spacer(minLength: 0)
             }
 
-            MiniAreaSpark(values: data.trendCosts, color: chartAccent)
-                .frame(height: 18)
+            BlendedAreaSpark(
+                values: data.trendCosts,
+                labels: data.bucketLabels,
+                providerFilter: engine.providerFilter,
+                fallbackColor: cardAccent,
+                theme: theme,
+                ownerID: "ai.kpi.cost",
+                formatValue: { v in AIFormatters.compactUSD(v) }
+            )
+            .frame(height: 18)
         }
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let loc):
+                if loc.y < 68 {
+                    showKPISummaryTooltip(kind: 2, data: data)
+                }
+            case .ended:
+                FloatingTooltip.shared.hide(ownerID: "ai.kpi.cost.head")
+            }
+        }
+    }
+
+    private func showKPISummaryTooltip(kind: Int, data: AIDashboardComputed) {
+        let gColor = AIProviderBlend.nsEmerald(isDark: theme.isDark)
+        let mColor = AIProviderBlend.nsViolet(isDark: theme.isDark)
+        let owner: String
+        var lines: [TooltipDetailLine] = []
+
+        switch kind {
+        case 0:
+            owner = "ai.kpi.req.head"
+            lines.append(TooltipDetailLine("请求数 (\(engine.timeRange.rawValue)) · 共 \(AIFormatters.tokens(data.requestCount)) 次", bold: true))
+            lines.append(TooltipDetailLine("GPT: \(AIFormatters.tokens(data.gptRequests)) 次", color: gColor))
+            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.tokens(data.geminiRequests)) 次", color: mColor))
+        case 1:
+            owner = "ai.kpi.tok.head"
+            lines.append(TooltipDetailLine("Token 总量 (\(engine.timeRange.rawValue)) · ↑\(AIFormatters.tokens(data.inputTokens)) ↓\(AIFormatters.tokens(data.outputTokens))", bold: true))
+            lines.append(TooltipDetailLine("GPT: \(AIFormatters.tokens(data.gptInputTokens + data.gptOutputTokens)) (↑\(AIFormatters.tokens(data.gptInputTokens)) · ↓\(AIFormatters.tokens(data.gptOutputTokens)))", color: gColor))
+            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.tokens(data.geminiInputTokens + data.geminiOutputTokens)) (↑\(AIFormatters.tokens(data.geminiInputTokens)) · ↓\(AIFormatters.tokens(data.geminiOutputTokens)))", color: mColor))
+        default:
+            owner = "ai.kpi.cost.head"
+            lines.append(TooltipDetailLine("等效费用 (\(engine.timeRange.rawValue)) · 共 \(AIFormatters.compactUSD(data.estimatedCostUSD))", bold: true))
+            lines.append(TooltipDetailLine("GPT: \(AIFormatters.compactUSD(data.gptCostUSD))", color: gColor))
+            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.compactUSD(data.geminiCostUSD))", color: mColor))
+        }
+        FloatingTooltip.shared.showLines(lines, ownerID: owner, isDark: theme.isDark)
     }
 
     private var trendSpanHint: String {
@@ -625,21 +950,17 @@ struct AIDashboardView: View {
         }
     }
 
+    // MARK: - Heatmap Section (Native AppKit NSScrollView + Per-Cell Proportional Blend + Cursor Tooltip)
+
     private func heatmapCardSection(data: AIDashboardComputed) -> some View {
         let hm = data.heatmap
-        let activeGrid: [[Double]]
-        let activeMax: Double
-        switch heatmapMetric {
-        case 0:
-            activeGrid = hm.tokensGrid
-            activeMax = hm.maxTokens
-        case 1:
-            activeGrid = hm.requestsGrid
-            activeMax = hm.maxRequests
-        default:
-            activeGrid = hm.costsGrid
-            activeMax = hm.maxCosts
-        }
+        let activeMax: Double = {
+            switch heatmapMetric {
+            case 0: return hm.maxTokens
+            case 1: return hm.maxRequests
+            default: return hm.maxCosts
+            }
+        }()
         let totalDays = hm.dayLabels.count
 
         return aiCard {
@@ -651,28 +972,33 @@ struct AIDashboardView: View {
                 if let cell = hoveredCell,
                    cell.day >= 0, cell.day < totalDays,
                    cell.slot >= 0, cell.slot < 6 {
-                    let val = activeGrid[cell.day][cell.slot]
-                    Text("\(hm.dayLabels[cell.day]) \(slotRangeText(cell.slot)) · \(formatHeatmapValue(val))")
-                        .font(.system(size: 9.5, weight: .semibold))
+                    let pair = hm.cells[cell.day][cell.slot].pair(for: heatmapMetric)
+                    let hdrColor = blendedAccent(gpt: pair.gpt, gemini: pair.gemini)
+                    Text("\(hm.dayLabels[cell.day]) \(slotRangeText(cell.slot)) · \(formatHeatmapValue(pair.total))")
+                        .font(.system(size: 9.4, weight: .semibold))
                         .monospacedDigit()
-                        .foregroundStyle(chartAccent)
+                        .foregroundStyle(hdrColor)
                         .lineLimit(1)
                 } else if let sel = selectedHeatmapDay,
                           sel >= 0, sel < totalDays {
+                    let dTok = hm.dayTokens[sel]
+                    let dReq = hm.dayRequests[sel]
+                    let dCost = hm.dayCosts[sel]
+                    let hdrColor = blendedAccent(gpt: dTok.gpt, gemini: dTok.gemini)
                     Button(action: { selectedHeatmapDay = nil }) {
                         HStack(spacing: 3) {
-                            Text("\(hm.dayLabels[sel]) 全天 · \(AIFormatters.tokens(hm.dayTokens[sel])) · \(hm.dayRequests[sel])次 · \(AIFormatters.compactUSD(hm.dayCosts[sel]))")
+                            Text("\(hm.dayLabels[sel]) 全天 · \(AIFormatters.tokens(Int(dTok.total.rounded()))) · \(Int(dReq.total.rounded()))次 · \(AIFormatters.compactUSD(dCost.total))")
                                 .font(.system(size: 9.2, weight: .semibold))
                                 .monospacedDigit()
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 9))
                         }
-                        .foregroundStyle(chartAccent)
+                        .foregroundStyle(hdrColor)
                     }
                     .buttonStyle(.plain)
                     .help("点击取消日期锁定")
                 } else {
-                    Text(totalDays > 25 ? "共 \(totalDays) 天 · 左右滑动浏览" : "共 \(totalDays) 天 · 点击列查看单日")
+                    Text(totalDays > 25 ? "共 \(totalDays) 天 · 左右滑动浏览" : "共 \(totalDays) 天 · 悬浮查看明细")
                         .font(.system(size: 9.2))
                         .foregroundStyle(theme.text3)
                         .lineLimit(1)
@@ -689,11 +1015,12 @@ struct AIDashboardView: View {
                 .background(theme.surface2, in: Capsule())
             }
 
-            UsageHeatmapCanvas(
+            NativeHeatmapScrollView(
                 dayLabels: hm.dayLabels,
-                grid: activeGrid,
+                cells: hm.cells,
+                metric: heatmapMetric,
                 maxValue: activeMax,
-                tint: chartAccent,
+                providerFilter: engine.providerFilter,
                 hoveredCell: $hoveredCell,
                 selectedDay: $selectedHeatmapDay,
                 theme: theme
@@ -701,6 +1028,8 @@ struct AIDashboardView: View {
             .frame(height: 94)
         }
     }
+
+    // MARK: - Model Distribution (Prefix-Stripped Green/Purple Model Names + Zero Ellipsis)
 
     private func modelDistributionCard(data: AIDashboardComputed) -> some View {
         let sortedModels: [AIModelRowData] = modelMetric == 0
@@ -749,10 +1078,10 @@ struct AIDashboardView: View {
             if sortedModels.isEmpty {
                 emptyHint("当前范围暂无模型记录")
             } else {
-                HStack(alignment: .center, spacing: 9) {
+                HStack(alignment: .center, spacing: 6.5) {
                     let slices: [(id: String, value: Double, color: Color)] = Array(sortedModels.enumerated()).map { idx, m in
                         let v = modelMetric == 0 ? Double(m.tokens) : max(0.0, m.costUSD)
-                        return (m.id, v, modelRankColor(index: idx))
+                        return (m.id, v, modelSliceColor(model: m, index: idx))
                     }
 
                     DonutChartView(
@@ -762,26 +1091,27 @@ struct AIDashboardView: View {
                         centerBottom: centerBottom,
                         theme: theme
                     )
-                    .frame(width: 78, height: 78)
+                    .frame(width: 68, height: 68)
 
                     ScrollView(.vertical, showsIndicators: false) {
-                        LazyVStack(spacing: 4) {
+                        LazyVStack(spacing: 3.5) {
                             ForEach(Array(sortedModels.enumerated()), id: \.element.id) { idx, m in
                                 let val = modelMetric == 0 ? Double(m.tokens) : m.costUSD
                                 let pct = min(100.0, val * 100.0 / totalMetricVal)
-                                let rankColor = modelRankColor(index: idx)
+                                let sliceColor = modelSliceColor(model: m, index: idx)
+                                let nameColor = providerColor(m.provider)
                                 let isHover = hoveredModelID == m.id
 
                                 HStack(spacing: 4) {
                                     Circle()
-                                        .fill(rankColor)
-                                        .frame(width: 6, height: 6)
+                                        .fill(sliceColor)
+                                        .frame(width: 5.5, height: 5.5)
 
-                                    Text(shortModelName(m.model))
-                                        .font(.system(size: 9.4, weight: isHover ? .semibold : .medium))
-                                        .foregroundStyle(theme.text)
+                                    Text(m.displayModel)
+                                        .font(.system(size: 9.2, weight: isHover ? .semibold : .medium))
+                                        .foregroundStyle(nameColor)
                                         .lineLimit(1)
-                                        .truncationMode(.tail)
+                                        .minimumScaleFactor(0.76)
 
                                     Spacer(minLength: 2)
 
@@ -790,22 +1120,32 @@ struct AIDashboardView: View {
                                             ? (pct >= 1 ? String(format: "%.0f%%", pct) : "<1%")
                                             : AIFormatters.compactUSD(m.costUSD)
                                     )
-                                    .font(.system(size: 9, weight: .semibold))
+                                    .font(.system(size: 8.8, weight: .semibold))
                                     .monospacedDigit()
-                                    .foregroundStyle(isHover ? rankColor : theme.text2)
+                                    .foregroundStyle(isHover ? nameColor : theme.text2)
                                 }
-                                .padding(.horizontal, 4)
+                                .padding(.horizontal, 3.5)
                                 .padding(.vertical, 2)
                                 .background(
                                     isHover ? theme.surface2 : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                                 )
                                 .contentShape(Rectangle())
-                                .onHover { hovering in
-                                    if hovering {
-                                        hoveredModelID = m.id
-                                    } else if hoveredModelID == m.id {
-                                        hoveredModelID = nil
+                                .onContinuousHover { phase in
+                                    switch phase {
+                                    case .active:
+                                        if hoveredModelID != m.id { hoveredModelID = m.id }
+                                        let pColor = m.provider == .gpt
+                                            ? AIProviderBlend.nsEmerald(isDark: theme.isDark)
+                                            : AIProviderBlend.nsViolet(isDark: theme.isDark)
+                                        FloatingTooltip.shared.showLines([
+                                            TooltipDetailLine("\(m.rawModel)", color: pColor, bold: true),
+                                            TooltipDetailLine("Tokens: \(AIFormatters.tokens(m.tokens)) · 费用: \(AIFormatters.compactUSD(m.costUSD))"),
+                                            TooltipDetailLine("请求: \(AIFormatters.tokens(m.requests)) 次 · 占比: \(String(format: "%.1f%%", pct))")
+                                        ], ownerID: "ai.model.\(m.id)", isDark: theme.isDark)
+                                    case .ended:
+                                        if hoveredModelID == m.id { hoveredModelID = nil }
+                                        FloatingTooltip.shared.hide(ownerID: "ai.model.\(m.id)")
                                     }
                                 }
                             }
@@ -818,6 +1158,8 @@ struct AIDashboardView: View {
             }
         }
     }
+
+    // MARK: - Project Usage (Concrete Values + Active Dates + Daily Hover Tooltip)
 
     private func projectUsageCard(data: AIDashboardComputed) -> some View {
         aiCard {
@@ -837,54 +1179,15 @@ struct AIDashboardView: View {
             } else {
                 let sum = Double(max(1, data.totalTokens))
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 7) {
+                    LazyVStack(spacing: 6.5) {
                         ForEach(data.projects) { proj in
                             let pct = min(100.0, Double(proj.tokens) * 100.0 / sum)
-                            let barColor = providerColor(proj.dominantProvider)
-
-                            VStack(spacing: 2.5) {
-                                HStack(spacing: 3.5) {
-                                    HStack(spacing: 2) {
-                                        ForEach(proj.providers) { p in
-                                            Text(shortProviderTag(p))
-                                                .font(.system(size: 7.5, weight: .bold))
-                                                .foregroundStyle(providerColor(p))
-                                                .padding(.horizontal, 3.5)
-                                                .padding(.vertical, 0.5)
-                                                .background(providerColor(p).opacity(0.13), in: Capsule())
-                                        }
-                                    }
-
-                                    if let host = proj.host, !host.isEmpty {
-                                        Text(host)
-                                            .font(.system(size: 7.5, weight: .medium))
-                                            .foregroundStyle(theme.text2)
-                                            .padding(.horizontal, 3.5)
-                                            .padding(.vertical, 0.5)
-                                            .background(theme.surface2, in: Capsule())
-                                    }
-
-                                    Text(proj.name)
-                                        .font(.system(size: 9.5, weight: .medium))
-                                        .foregroundStyle(theme.text)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-
-                                    Spacer(minLength: 2)
-
-                                    Text("\(AIFormatters.tokens(proj.tokens)) · \(pct >= 1 ? String(format: "%.0f%%", pct) : "<1%")")
-                                        .font(.system(size: 8.8, weight: .semibold))
-                                        .monospacedDigit()
-                                        .foregroundStyle(theme.text2)
-                                }
-
-                                ProjectDailyStripCanvas(
-                                    dailyTokens: proj.dailyTokens,
-                                    barColor: barColor,
-                                    emptyColor: theme.surface2
-                                )
-                                .frame(height: 5)
-                            }
+                            ProjectUsageRowView(
+                                proj: proj,
+                                sharePercent: pct,
+                                providerFilter: engine.providerFilter,
+                                theme: theme
+                            )
                         }
                     }
                     .padding(.top, 2)
@@ -919,38 +1222,48 @@ struct AIDashboardView: View {
         }
     }
 
-    private func modelRankColor(index: Int) -> Color {
-        if theme.isDark {
-            let darkSlots: [Color] = [
-                Color(red: 0.220, green: 0.741, blue: 0.973),
-                Color(red: 0.176, green: 0.831, blue: 0.749),
-                Color(red: 0.655, green: 0.545, blue: 0.980),
-                Color(red: 0.984, green: 0.749, blue: 0.141),
-                Color(red: 0.984, green: 0.443, blue: 0.522),
-                Color(red: 0.204, green: 0.827, blue: 0.600),
-                Color(red: 0.376, green: 0.647, blue: 0.980),
-                Color(red: 0.910, green: 0.475, blue: 0.976)
-            ]
-            return darkSlots[index % darkSlots.count]
+    private func modelSliceColor(model: AIModelRowData, index: Int) -> Color {
+        if model.provider == .gemini {
+            let violetShades: [Color] = theme.isDark
+                ? [
+                    Color(red: 0.685, green: 0.545, blue: 0.990),
+                    Color(red: 0.820, green: 0.480, blue: 0.980),
+                    Color(red: 0.540, green: 0.500, blue: 0.980),
+                    Color(red: 0.910, green: 0.550, blue: 0.960)
+                ]
+                : [
+                    Color(red: 0.545, green: 0.345, blue: 0.965),
+                    Color(red: 0.680, green: 0.260, blue: 0.920),
+                    Color(red: 0.410, green: 0.310, blue: 0.930),
+                    Color(red: 0.780, green: 0.240, blue: 0.820)
+                ]
+            return violetShades[index % violetShades.count]
         } else {
-            let lightSlots: [Color] = [
-                Color(red: 0.145, green: 0.388, blue: 0.922),
-                Color(red: 0.051, green: 0.580, blue: 0.533),
-                Color(red: 0.486, green: 0.227, blue: 0.929),
-                Color(red: 0.851, green: 0.467, blue: 0.024),
-                Color(red: 0.882, green: 0.114, blue: 0.282),
-                Color(red: 0.020, green: 0.588, blue: 0.412),
-                Color(red: 0.008, green: 0.518, blue: 0.780),
-                Color(red: 0.576, green: 0.200, blue: 0.918)
-            ]
-            return lightSlots[index % lightSlots.count]
+            let emeraldPalette: [Color] = theme.isDark
+                ? [
+                    Color(red: 0.133, green: 0.773, blue: 0.545),
+                    Color(red: 0.176, green: 0.855, blue: 0.730),
+                    Color(red: 0.340, green: 0.860, blue: 0.440),
+                    Color(red: 0.160, green: 0.720, blue: 0.840),
+                    Color(red: 0.960, green: 0.730, blue: 0.200),
+                    Color(red: 0.980, green: 0.480, blue: 0.500)
+                ]
+                : [
+                    Color(red: 0.020, green: 0.588, blue: 0.412),
+                    Color(red: 0.045, green: 0.610, blue: 0.580),
+                    Color(red: 0.120, green: 0.660, blue: 0.280),
+                    Color(red: 0.030, green: 0.530, blue: 0.740),
+                    Color(red: 0.850, green: 0.480, blue: 0.040),
+                    Color(red: 0.870, green: 0.200, blue: 0.340)
+                ]
+            return emeraldPalette[index % emeraldPalette.count]
         }
     }
 
     private func providerColor(_ provider: AIProvider) -> Color {
         switch provider {
         case .gpt: return theme.emerald
-        case .gemini: return theme.sky
+        case .gemini: return theme.violet
         case .claude: return theme.violet
         }
     }
@@ -967,19 +1280,512 @@ struct AIDashboardView: View {
         let start = slot * 4
         return String(format: "%02d:00-%02d:00", start, start + 4)
     }
+}
 
-    private func shortModelName(_ name: String) -> String {
-        name.replacingOccurrences(of: "models/", with: "")
-            .replacingOccurrences(of: "-preview", with: "")
-            .replacingOccurrences(of: "-latest", with: "")
+// MARK: - Project Usage Row with Concrete Values, Active Date, & Per-Day Strip Hover Tooltip
+
+private struct ProjectUsageRowView: View {
+    let proj: AIProjectUsageRow
+    let sharePercent: Double
+    let providerFilter: ProviderFilter
+    let theme: PulsePalette
+
+    @State private var hoveredDayIndex: Int? = nil
+
+    private static let shortDateFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd"
+        return f
+    }()
+
+    private static let fullDateTimeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd HH:mm"
+        return f
+    }()
+
+    private var recencyBadge: String {
+        let cal = Calendar.current
+        if cal.isDateInToday(proj.lastActiveAt) { return "今天" }
+        if cal.isDateInYesterday(proj.lastActiveAt) { return "昨天" }
+        return Self.shortDateFmt.string(from: proj.lastActiveAt)
     }
 
-    private func shortProviderTag(_ provider: AIProvider) -> String {
-        switch provider {
-        case .gpt: return "GPT"
-        case .gemini: return "Agy"
-        case .claude: return "Cld"
+    var body: some View {
+        VStack(spacing: 2.5) {
+            HStack(spacing: 3.5) {
+                HStack(spacing: 2) {
+                    ForEach(proj.providers) { p in
+                        let pColor = p == .gpt ? theme.emerald : theme.violet
+                        Text(p == .gpt ? "GPT" : "Gemini")
+                            .font(.system(size: 7.2, weight: .bold))
+                            .foregroundStyle(pColor)
+                            .padding(.horizontal, 3.5)
+                            .padding(.vertical, 0.5)
+                            .background(pColor.opacity(0.13), in: Capsule())
+                    }
+                }
+
+                if let host = proj.host, !host.isEmpty {
+                    Text(host)
+                        .font(.system(size: 7.2, weight: .medium))
+                        .foregroundStyle(theme.text2)
+                        .padding(.horizontal, 3.5)
+                        .padding(.vertical, 0.5)
+                        .background(theme.surface2, in: Capsule())
+                }
+
+                Text(proj.name)
+                    .font(.system(size: 9.3, weight: .medium))
+                    .foregroundStyle(theme.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 2)
+
+                Text(recencyBadge)
+                    .font(.system(size: 7.8))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.text3)
+
+                Text("\(AIFormatters.tokens(proj.tokens)) · \(AIFormatters.compactUSD(proj.costUSD))")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.text2)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    showProjectTotalTooltip()
+                case .ended:
+                    FloatingTooltip.shared.hide(ownerID: "ai.proj.head.\(proj.id)")
+                }
+            }
+
+            GeometryReader { geo in
+                let n = proj.daily.count
+                let gap: CGFloat = 1.5
+                let cellW = max(1.0, (geo.size.width - gap * CGFloat(max(1, n - 1))) / CGFloat(max(1, n)))
+                let stepX = cellW + gap
+
+                Canvas { ctx, size in
+                    guard n > 0, size.width > 4 else { return }
+                    let pMax = Double(max(1, proj.daily.map(\.totalTokens).max() ?? 1))
+                    for i in 0..<n {
+                        let x = CGFloat(i) * stepX
+                        let rect = CGRect(x: x, y: 0, width: cellW, height: size.height)
+                        let path = Path(roundedRect: rect, cornerRadius: 1.5, style: .continuous)
+                        let d = proj.daily[i]
+                        let tot = d.totalTokens
+                        if tot > 0 {
+                            let color: Color
+                            switch providerFilter {
+                            case .gpt: color = theme.emerald
+                            case .gemini: color = theme.violet
+                            case .all, .claude:
+                                color = AIProviderBlend.mixColor(
+                                    gpt: Double(d.gptTokens),
+                                    gemini: Double(d.geminiTokens),
+                                    isDark: theme.isDark,
+                                    defaultFilter: .all
+                                )
+                            }
+                            let intensity = max(0.28, min(1.0, pow(Double(tot) / pMax, 0.55)))
+                            ctx.fill(path, with: .color(color.opacity(intensity)))
+                        } else {
+                            ctx.fill(path, with: .color(theme.surface2))
+                        }
+                        if hoveredDayIndex == i {
+                            ctx.stroke(path, with: .color(theme.text), lineWidth: 0.9)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        let idx = Int(loc.x / stepX)
+                        if idx >= 0 && idx < n {
+                            if hoveredDayIndex != idx { hoveredDayIndex = idx }
+                            showProjectDayTooltip(day: proj.daily[idx])
+                        } else {
+                            hoveredDayIndex = nil
+                            FloatingTooltip.shared.hide(ownerID: "ai.proj.day.\(proj.id)")
+                        }
+                    case .ended:
+                        hoveredDayIndex = nil
+                        FloatingTooltip.shared.hide(ownerID: "ai.proj.day.\(proj.id)")
+                    }
+                }
+            }
+            .frame(height: 5.5)
         }
+    }
+
+    private func showProjectTotalTooltip() {
+        let gColor = AIProviderBlend.nsEmerald(isDark: theme.isDark)
+        let mColor = AIProviderBlend.nsViolet(isDark: theme.isDark)
+        let hostSuffix = (proj.host?.isEmpty == false) ? " (\(proj.host!))" : ""
+        let spanStr = "\(Self.shortDateFmt.string(from: proj.firstActiveAt)) – \(Self.fullDateTimeFmt.string(from: proj.lastActiveAt))"
+        var lines: [TooltipDetailLine] = [
+            TooltipDetailLine("\(proj.name)\(hostSuffix) · 占比 \(String(format: "%.1f%%", sharePercent))", bold: true),
+            TooltipDetailLine("总计: \(AIFormatters.tokens(proj.tokens)) · \(AIFormatters.compactUSD(proj.costUSD)) · \(AIFormatters.tokens(proj.requests)) 次"),
+            TooltipDetailLine("活跃: \(spanStr)")
+        ]
+        if proj.gptTokens > 0 || providerFilter != .gemini {
+            lines.append(TooltipDetailLine("GPT: \(AIFormatters.tokens(proj.gptTokens)) · \(AIFormatters.compactUSD(proj.gptCostUSD))", color: gColor))
+        }
+        if proj.geminiTokens > 0 || providerFilter != .gpt {
+            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.tokens(proj.geminiTokens)) · \(AIFormatters.compactUSD(proj.geminiCostUSD))", color: mColor))
+        }
+        FloatingTooltip.shared.showLines(lines, ownerID: "ai.proj.head.\(proj.id)", isDark: theme.isDark)
+    }
+
+    private func showProjectDayTooltip(day: ProjectDayBucket) {
+        let gColor = AIProviderBlend.nsEmerald(isDark: theme.isDark)
+        let mColor = AIProviderBlend.nsViolet(isDark: theme.isDark)
+        var lines: [TooltipDetailLine] = [
+            TooltipDetailLine("\(proj.name) · \(day.dateLabel)", bold: true)
+        ]
+        if day.totalTokens == 0 {
+            lines.append(TooltipDetailLine("当日无调用记录"))
+        } else {
+            lines.append(TooltipDetailLine("当日: \(AIFormatters.tokens(day.totalTokens)) · \(AIFormatters.compactUSD(day.totalCostUSD)) · \(day.requests) 次"))
+            lines.append(TooltipDetailLine("GPT: \(AIFormatters.tokens(day.gptTokens)) (\(AIFormatters.compactUSD(day.gptCostUSD)))", color: gColor))
+            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.tokens(day.geminiTokens)) (\(AIFormatters.compactUSD(day.geminiCostUSD)))", color: mColor))
+        }
+        FloatingTooltip.shared.showLines(lines, ownerID: "ai.proj.day.\(proj.id)", isDark: theme.isDark)
+    }
+}
+
+// MARK: - Rock-Solid Pure AppKit NSScrollView Heatmap (<400 KB Memory, Zero Blank Bug, Native Hover Tooltip)
+
+private struct NativeHeatmapScrollView: NSViewRepresentable {
+    let dayLabels: [String]
+    let cells: [[HeatmapCellMetrics]]
+    let metric: Int
+    let maxValue: Double
+    let providerFilter: ProviderFilter
+    @Binding var hoveredCell: (day: Int, slot: Int)?
+    @Binding var selectedDay: Int?
+    let theme: PulsePalette
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let sv = NSScrollView()
+        sv.drawsBackground = false
+        sv.hasHorizontalScroller = false
+        sv.hasVerticalScroller = false
+        sv.autohidesScrollers = true
+        sv.borderType = .noBorder
+
+        let doc = HeatmapDocumentNSView()
+        sv.documentView = doc
+        return sv
+    }
+
+    func updateNSView(_ sv: NSScrollView, context: Context) {
+        guard let doc = sv.documentView as? HeatmapDocumentNSView else { return }
+        let hoveredBinding = $hoveredCell
+        let selectedBinding = $selectedDay
+
+        doc.onHoverChanged = { next in
+            if hoveredBinding.wrappedValue?.day != next?.day || hoveredBinding.wrappedValue?.slot != next?.slot {
+                hoveredBinding.wrappedValue = next
+            }
+        }
+        doc.onSelectDay = { day in
+            selectedBinding.wrappedValue = (selectedBinding.wrappedValue == day) ? nil : day
+        }
+
+        let viewportW = max(320, sv.bounds.width > 10 ? sv.bounds.width : 398)
+        let viewportH = max(70, sv.bounds.height > 10 ? sv.bounds.height : 94)
+        let scrollAnchorSig = "\(dayLabels.count)|\(dayLabels.last ?? "")|\(providerFilter.rawValue)"
+        let shouldAnchorRight = doc.lastScrollAnchorSig != scrollAnchorSig
+
+        doc.apply(
+            dayLabels: dayLabels,
+            cells: cells,
+            metric: metric,
+            maxValue: maxValue,
+            providerFilter: providerFilter,
+            hoveredCell: hoveredCell,
+            selectedDay: selectedDay,
+            isDark: theme.isDark,
+            viewportSize: NSSize(width: viewportW, height: viewportH)
+        )
+
+        if shouldAnchorRight {
+            doc.lastScrollAnchorSig = scrollAnchorSig
+            DispatchQueue.main.async {
+                let clipW = sv.contentView.bounds.width
+                let maxOffset = max(0, doc.frame.width - clipW)
+                sv.contentView.scroll(to: NSPoint(x: maxOffset, y: 0))
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+        } else {
+            // Always clamp if content shrank so it can never sit in empty offscreen space
+            let clipW = sv.contentView.bounds.width
+            let maxOffset = max(0, doc.frame.width - clipW)
+            if sv.contentView.bounds.origin.x > maxOffset + 1 {
+                sv.contentView.scroll(to: NSPoint(x: maxOffset, y: 0))
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+        }
+    }
+}
+
+private final class HeatmapDocumentNSView: NSView {
+    override var isFlipped: Bool { true }
+
+    var lastScrollAnchorSig: String = ""
+    var onHoverChanged: (((day: Int, slot: Int)?) -> Void)?
+    var onSelectDay: ((Int) -> Void)?
+
+    private var dayLabels: [String] = []
+    private var cells: [[HeatmapCellMetrics]] = []
+    private var metric: Int = 0
+    private var maxValue: Double = 1
+    private var providerFilter: ProviderFilter = .all
+    private var hoveredCell: (day: Int, slot: Int)? = nil
+    private var selectedDay: Int? = nil
+    private var isDark: Bool = false
+
+    private let horizontalPad: CGFloat = 4
+    private let colSpacing: CGFloat = 2.8
+    private let rowSpacing: CGFloat = 2.8
+    private let labelAreaH: CGFloat = 14
+    private var cellW: CGFloat = 14.5
+    private var cellH: CGFloat = 11
+    private var gridH: CGFloat = 80
+    private var trackingRef: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    func apply(
+        dayLabels: [String],
+        cells: [[HeatmapCellMetrics]],
+        metric: Int,
+        maxValue: Double,
+        providerFilter: ProviderFilter,
+        hoveredCell: (day: Int, slot: Int)?,
+        selectedDay: Int?,
+        isDark: Bool,
+        viewportSize: NSSize
+    ) {
+        self.dayLabels = dayLabels
+        self.cells = cells
+        self.metric = metric
+        self.maxValue = max(1e-6, maxValue)
+        self.providerFilter = providerFilter
+        self.hoveredCell = hoveredCell
+        self.selectedDay = selectedDay
+        self.isDark = isDark
+
+        let days = dayLabels.count
+        gridH = max(36, viewportSize.height - labelAreaH)
+        cellH = max(5, (gridH - rowSpacing * 5) / 6.0)
+        let availW = max(40, viewportSize.width - horizontalPad * 2)
+        let minFillW = (availW - colSpacing * CGFloat(max(1, days - 1))) / CGFloat(max(1, days))
+        cellW = max(14.5, minFillW)
+
+        let totalW = max(
+            viewportSize.width,
+            horizontalPad * 2 + CGFloat(max(1, days)) * cellW + CGFloat(max(0, days - 1)) * colSpacing
+        )
+        let targetSize = NSSize(width: ceil(totalW), height: viewportSize.height)
+        if abs(frame.width - targetSize.width) > 0.5 || abs(frame.height - targetSize.height) > 0.5 {
+            setFrameSize(targetSize)
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let days = dayLabels.count
+        guard days > 0, cells.count == days, let cg = NSGraphicsContext.current?.cgContext else { return }
+
+        let stepX = cellW + colSpacing
+        let stepY = cellH + rowSpacing
+        let emptyFill: NSColor = isDark
+            ? NSColor(calibratedRed: 0.122, green: 0.165, blue: 0.235, alpha: 1.0)
+            : NSColor(calibratedRed: 0.945, green: 0.961, blue: 0.976, alpha: 1.0)
+        let hoverStroke: NSColor = isDark
+            ? NSColor(calibratedRed: 0.945, green: 0.961, blue: 0.976, alpha: 1.0)
+            : NSColor(calibratedRed: 0.059, green: 0.090, blue: 0.165, alpha: 1.0)
+        let tickTextColor: NSColor = isDark
+            ? NSColor(calibratedRed: 0.435, green: 0.498, blue: 0.592, alpha: 1.0)
+            : NSColor(calibratedRed: 0.580, green: 0.639, blue: 0.722, alpha: 1.0)
+        let tickFont = NSFont.monospacedDigitSystemFont(ofSize: 7.8, weight: .regular)
+
+        // Only draw columns intersecting `dirtyRect` (+2 column margin for date labels) -> ~0.04ms!
+        let minDay = max(0, Int(floor((dirtyRect.minX - horizontalPad) / stepX)) - 2)
+        let maxDay = min(days - 1, Int(ceil((dirtyRect.maxX - horizontalPad) / stepX)) + 2)
+        guard minDay <= maxDay else { return }
+
+        for day in minDay...maxDay {
+            let x = horizontalPad + CGFloat(day) * stepX
+            let isDaySelected = (selectedDay == day)
+            let distFromEnd = (days - 1) - day
+            let showTick = (distFromEnd % 7 == 0) || day == 0
+
+            for slot in 0..<6 {
+                let y = CGFloat(slot) * stepY
+                let rect = CGRect(x: x, y: y, width: cellW, height: cellH)
+                let path = CGPath(roundedRect: rect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+                let pair = cells[day][slot].pair(for: metric)
+                let val = pair.total
+
+                if val > 0 {
+                    let baseColor: NSColor
+                    switch providerFilter {
+                    case .gpt: baseColor = AIProviderBlend.nsEmerald(isDark: isDark)
+                    case .gemini: baseColor = AIProviderBlend.nsViolet(isDark: isDark)
+                    case .all, .claude:
+                        baseColor = AIProviderBlend.mixNSColor(gpt: pair.gpt, gemini: pair.gemini, isDark: isDark, defaultFilter: .all)
+                    }
+                    let norm = pow(min(1.0, val / maxValue), 0.52)
+                    cg.setFillColor(baseColor.withAlphaComponent(0.22 + 0.78 * norm).cgColor)
+                } else {
+                    cg.setFillColor(emptyFill.cgColor)
+                }
+                cg.addPath(path)
+                cg.fillPath()
+
+                let isHover = (hoveredCell?.day == day && hoveredCell?.slot == slot)
+                if isHover {
+                    cg.setStrokeColor(hoverStroke.cgColor)
+                    cg.setLineWidth(1.1)
+                    cg.addPath(path)
+                    cg.strokePath()
+                } else if isDaySelected {
+                    let selColor = AIProviderBlend.mixNSColor(gpt: pair.gpt, gemini: pair.gemini, isDark: isDark, defaultFilter: providerFilter)
+                    cg.setStrokeColor(selColor.withAlphaComponent(0.82).cgColor)
+                    cg.setLineWidth(0.9)
+                    cg.addPath(path)
+                    cg.strokePath()
+                }
+            }
+
+            if showTick && (day == 0 ? distFromEnd >= 4 : true) {
+                let labelStr = dayLabels[day] as NSString
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: tickFont,
+                    .foregroundColor: isDaySelected ? hoverStroke : tickTextColor
+                ]
+                let sz = labelStr.size(withAttributes: attrs)
+                let labelY = gridH + 2.0
+                let labelX: CGFloat
+                if day == days - 1 {
+                    labelX = x + cellW - sz.width
+                } else if day == 0 {
+                    labelX = x
+                } else {
+                    labelX = x + (cellW - sz.width) * 0.5
+                }
+                labelStr.draw(at: NSPoint(x: labelX, y: labelY), withAttributes: attrs)
+            }
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let loc = convert(event.locationInWindow, from: nil)
+        guard let hit = hitCell(at: loc) else {
+            clearHover()
+            return
+        }
+        if hoveredCell?.day != hit.day || hoveredCell?.slot != hit.slot {
+            hoveredCell = hit
+            needsDisplay = true
+            onHoverChanged?(hit)
+        }
+        showCellTooltip(day: hit.day, slot: hit.slot)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        clearHover()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let loc = convert(event.locationInWindow, from: nil)
+        let days = dayLabels.count
+        let stepX = cellW + colSpacing
+        let relX = loc.x - horizontalPad
+        guard days > 0, relX >= 0 else { return }
+        let d = Int(relX / stepX)
+        if d >= 0 && d < days {
+            onSelectDay?(d)
+        }
+    }
+
+    private func hitCell(at loc: NSPoint) -> (day: Int, slot: Int)? {
+        let days = dayLabels.count
+        guard days > 0, cells.count == days, loc.y >= 0, loc.y <= gridH else { return nil }
+        let stepX = cellW + colSpacing
+        let stepY = cellH + rowSpacing
+        let relX = loc.x - horizontalPad
+        guard relX >= 0 else { return nil }
+        let d = Int(relX / stepX)
+        let s = Int(loc.y / stepY)
+        guard d >= 0 && d < days, s >= 0 && s < 6 else { return nil }
+        return (d, s)
+    }
+
+    private func clearHover() {
+        if hoveredCell != nil {
+            hoveredCell = nil
+            needsDisplay = true
+            onHoverChanged?(nil)
+        }
+        FloatingTooltip.shared.hide(ownerID: "ai.heatmap")
+    }
+
+    private func showCellTooltip(day: Int, slot: Int) {
+        guard day >= 0, day < dayLabels.count, slot >= 0, slot < 6 else { return }
+        let c = cells[day][slot]
+        let slotStart = slot * 4
+        let timeStr = String(format: "%02d:00–%02d:00", slotStart, slotStart + 4)
+        let totTok = Int((c.gptTokens + c.geminiTokens).rounded())
+        let totReq = Int((c.gptRequests + c.geminiRequests).rounded())
+        let totCost = c.gptCost + c.geminiCost
+
+        let gColor = AIProviderBlend.nsEmerald(isDark: isDark)
+        let mColor = AIProviderBlend.nsViolet(isDark: isDark)
+
+        var lines: [TooltipDetailLine] = [
+            TooltipDetailLine("\(dayLabels[day]) \(timeStr)", bold: true)
+        ]
+        if totTok == 0 && totReq == 0 {
+            lines.append(TooltipDetailLine("该时段无调用记录"))
+        } else {
+            lines.append(TooltipDetailLine("合计: \(AIFormatters.compactUSD(totCost)) · \(AIFormatters.tokens(totTok)) · \(totReq) 次"))
+            lines.append(
+                TooltipDetailLine(
+                    "GPT: \(AIFormatters.compactUSD(c.gptCost)) · \(AIFormatters.tokens(Int(c.gptTokens.rounded()))) · \(Int(c.gptRequests.rounded())) 次",
+                    color: gColor
+                )
+            )
+            lines.append(
+                TooltipDetailLine(
+                    "Gemini: \(AIFormatters.compactUSD(c.geminiCost)) · \(AIFormatters.tokens(Int(c.geminiTokens.rounded()))) · \(Int(c.geminiRequests.rounded())) 次",
+                    color: mColor
+                )
+            )
+        }
+        FloatingTooltip.shared.showLines(lines, ownerID: "ai.heatmap", isDark: isDark)
     }
 }
 
@@ -1051,7 +1857,7 @@ private struct AIToolbarIconButton: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 3.5)
                         .padding(.vertical, 0.5)
-                        .background(theme.sky, in: Capsule())
+                        .background(theme.violet, in: Capsule())
                         .offset(x: 3, y: -2)
                 }
             }
@@ -1082,16 +1888,16 @@ private struct RemoteServersCard: View {
             HStack(spacing: 7) {
                 Image(systemName: "server.rack")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(theme.sky)
+                    .foregroundStyle(theme.violet)
                     .frame(width: 21, height: 21)
-                    .background(theme.sky.opacity(0.13), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(theme.violet.opacity(0.13), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text("远端 SSH 服务器同步")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(theme.text)
                     let enabledCount = remotes.statuses.filter(\.enabled).count
-                    Text("已启用 \(enabledCount) / \(remotes.statuses.count) 台 · 自动聚合远端 Codex 与 Antigravity 用量")
+                    Text("已启用 \(enabledCount) / \(remotes.statuses.count) 台 · 自动聚合远端 GPT 与 Gemini 用量")
                         .font(.system(size: 9))
                         .foregroundStyle(theme.text3)
                 }
@@ -1103,10 +1909,10 @@ private struct RemoteServersCard: View {
                         Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 9, weight: .semibold))
                         Text(anySyncing ? "同步中" : "立即同步").font(.system(size: 9.5, weight: .semibold))
                     }
-                    .foregroundStyle(theme.sky)
+                    .foregroundStyle(theme.violet)
                     .padding(.horizontal, 8.5)
                     .padding(.vertical, 4)
-                    .background(theme.sky.opacity(0.13), in: Capsule())
+                    .background(theme.violet.opacity(0.13), in: Capsule())
                 }
                 .buttonStyle(PulsePressButtonStyle())
 
@@ -1159,7 +1965,7 @@ private struct RemoteServersCard: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5.5)
-                        .background(theme.sky, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(theme.violet, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(PulsePressButtonStyle())
             }
@@ -1186,7 +1992,7 @@ private struct RemoteHostRow: View {
 
     private var statusColor: Color {
         if !status.enabled { return theme.text3 }
-        if status.isSyncing { return theme.sky }
+        if status.isSyncing { return theme.violet }
         if status.lastError != nil { return theme.rose }
         return status.lastSyncAt != nil ? theme.emerald : theme.text3
     }
@@ -1236,171 +2042,6 @@ private struct RemoteHostRow: View {
     }
 }
 
-// MARK: - Tiled LazyHStack Scrollable Heatmap (<1 MB VRAM Instead of 82 MB Wide Texture!)
-
-private struct HeatmapChunkRange: Identifiable {
-    let id: Int
-    let startDay: Int
-    let endDay: Int // exclusive
-}
-
-private struct UsageHeatmapCanvas: View {
-    let dayLabels: [String]
-    let grid: [[Double]]
-    let maxValue: Double
-    let tint: Color
-    @Binding var hoveredCell: (day: Int, slot: Int)?
-    @Binding var selectedDay: Int?
-    let theme: PulsePalette
-
-    private static func makeChunks(totalDays: Int) -> [HeatmapChunkRange] {
-        guard totalDays > 0 else { return [] }
-        if totalDays <= 24 {
-            return [HeatmapChunkRange(id: 0, startDay: 0, endDay: totalDays)]
-        }
-        // Offset chunk seams by 3 days from 7-day tick multiples so MM/dd labels never touch tile edges
-        var reversed: [(Int, Int)] = []
-        var end = totalDays
-        var isFirstRightChunk = true
-        while end > 0 {
-            let span = isFirstRightChunk ? 17 : 14
-            isFirstRightChunk = false
-            let start = max(0, end - span)
-            reversed.append((start, end))
-            end = start
-        }
-        return reversed.reversed().enumerated().map { idx, pair in
-            HeatmapChunkRange(id: idx, startDay: pair.0, endDay: pair.1)
-        }
-    }
-
-    var body: some View {
-        let days = dayLabels.count
-        let maxV = max(1e-6, maxValue)
-        let chunks = Self.makeChunks(totalDays: days)
-
-        GeometryReader { geo in
-            let horizontalPad: CGFloat = 4
-            let colSpacing: CGFloat = 2.8
-            let rowSpacing: CGFloat = 2.8
-            let labelAreaH: CGFloat = 14
-            let gridH = max(36, geo.size.height - labelAreaH)
-            let cellH = max(5, (gridH - rowSpacing * 5) / 6.0)
-            let availW = max(40, geo.size.width - horizontalPad * 2)
-            let minFillW = (availW - colSpacing * CGFloat(max(1, days - 1))) / CGFloat(max(1, days))
-            let cellW = max(14.5, minFillW)
-            let stepX = cellW + colSpacing
-            let stepY = cellH + rowSpacing
-
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 0) {
-                        ForEach(chunks) { chunk in
-                            let isFirst = chunk.startDay == 0
-                            let isLast = chunk.endDay == days
-                            let count = chunk.endDay - chunk.startDay
-                            let leadPad: CGFloat = isFirst ? horizontalPad : 0
-                            let trailPad: CGFloat = isLast ? horizontalPad : colSpacing
-                            let tileW = leadPad + CGFloat(count) * cellW + CGFloat(max(0, count - 1)) * colSpacing + trailPad
-
-                            Canvas { ctx, _ in
-                                for localIdx in 0..<count {
-                                    let day = chunk.startDay + localIdx
-                                    let x = leadPad + CGFloat(localIdx) * stepX
-                                    let isDaySelected = selectedDay == day
-                                    let distFromEnd = (days - 1) - day
-                                    let showTick = (distFromEnd % 7 == 0) || day == 0
-
-                                    for slot in 0..<6 {
-                                        let y = CGFloat(slot) * stepY
-                                        let rect = CGRect(x: x, y: y, width: cellW, height: cellH)
-                                        let val = grid[day][slot]
-                                        let norm = val > 0 ? pow(min(1.0, val / maxV), 0.52) : 0
-                                        let path = Path(roundedRect: rect, cornerRadius: 2.5, style: .continuous)
-
-                                        ctx.fill(path, with: .color(val > 0 ? tint.opacity(0.18 + 0.82 * norm) : theme.surface2))
-
-                                        let isHover = hoveredCell?.day == day && hoveredCell?.slot == slot
-                                        if isHover {
-                                            ctx.stroke(path, with: .color(theme.text), lineWidth: 1.1)
-                                        } else if isDaySelected {
-                                            ctx.stroke(path, with: .color(tint.opacity(0.78)), lineWidth: 0.85)
-                                        }
-                                    }
-
-                                    if showTick && (day == 0 ? distFromEnd >= 4 : true) {
-                                        let text = Text(dayLabels[day])
-                                            .font(.system(size: 7.8).monospacedDigit())
-                                            .foregroundStyle(isDaySelected ? tint : theme.text3)
-                                        let labelY = gridH + 7.5
-                                        if day == days - 1 {
-                                            ctx.draw(text, at: CGPoint(x: x + cellW, y: labelY), anchor: .trailing)
-                                        } else if day == 0 {
-                                            ctx.draw(text, at: CGPoint(x: x, y: labelY), anchor: .leading)
-                                        } else {
-                                            ctx.draw(text, at: CGPoint(x: x + cellW * 0.5, y: labelY), anchor: .center)
-                                        }
-                                    }
-                                }
-                            }
-                            .frame(width: tileW, height: geo.size.height)
-                            .contentShape(Rectangle())
-                            .onContinuousHover { phase in
-                                switch phase {
-                                case .active(let loc):
-                                    let relX = loc.x - leadPad
-                                    guard count > 0, relX >= 0, loc.y >= 0, loc.y <= gridH else {
-                                        if let h = hoveredCell, h.day >= chunk.startDay && h.day < chunk.endDay {
-                                            hoveredCell = nil
-                                        }
-                                        return
-                                    }
-                                    let localIdx = Int(relX / stepX)
-                                    let s = Int(loc.y / stepY)
-                                    let d = chunk.startDay + localIdx
-                                    if localIdx >= 0 && localIdx < count && s >= 0 && s < 6 {
-                                        if hoveredCell?.day != d || hoveredCell?.slot != s {
-                                            hoveredCell = (d, s)
-                                        }
-                                    } else if let h = hoveredCell, h.day >= chunk.startDay && h.day < chunk.endDay {
-                                        hoveredCell = nil
-                                    }
-                                case .ended:
-                                    if let h = hoveredCell, h.day >= chunk.startDay && h.day < chunk.endDay {
-                                        hoveredCell = nil
-                                    }
-                                }
-                            }
-                            .onTapGesture { loc in
-                                let relX = loc.x - leadPad
-                                guard count > 0, relX >= 0 else { return }
-                                let localIdx = Int(relX / stepX)
-                                if localIdx >= 0 && localIdx < count {
-                                    let d = chunk.startDay + localIdx
-                                    selectedDay = (selectedDay == d) ? nil : d
-                                }
-                            }
-                            .id(isLast ? "heatmap-end" : "heatmap-chunk-\(chunk.id)")
-                        }
-                    }
-                }
-                .defaultScrollAnchor(.trailing)
-                .onAppear { scrollToLatest(proxy: proxy, days: days) }
-                .onChange(of: days) { _, newDays in scrollToLatest(proxy: proxy, days: newDays) }
-                .onChange(of: dayLabels.last) { _, _ in scrollToLatest(proxy: proxy, days: days) }
-            }
-        }
-    }
-
-    private func scrollToLatest(proxy: ScrollViewProxy, days: Int) {
-        guard days > 0 else { return }
-        proxy.scrollTo("heatmap-end", anchor: .trailing)
-        DispatchQueue.main.async {
-            proxy.scrollTo("heatmap-end", anchor: .trailing)
-        }
-    }
-}
-
 // MARK: - Interactive Donut Distribution Chart
 
 private struct DonutChartView: View {
@@ -1415,8 +2056,8 @@ private struct DonutChartView: View {
         ZStack {
             Canvas { ctx, size in
                 let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                let radius = min(size.width, size.height) / 2 - 5.0
-                let baseLineW: CGFloat = 7.5
+                let radius = min(size.width, size.height) / 2 - 4.5
+                let baseLineW: CGFloat = 7.0
 
                 var bg = Path()
                 bg.addArc(center: center, radius: radius, startAngle: .zero, endAngle: .degrees(360), clockwise: false)
@@ -1426,10 +2067,10 @@ private struct DonutChartView: View {
                 let visibleSlices = slices.filter { ($0.value / total) * 360.0 >= 0.6 }
                 for item in visibleSlices {
                     let sweep = (item.value / total) * 360.0
-                    let gap = visibleSlices.count > 1 ? min(2.4, sweep * 0.20) : 0
+                    let gap = visibleSlices.count > 1 ? min(2.2, sweep * 0.20) : 0
                     let isHighlighted = highlightedID == item.id
                     let isDimmed = highlightedID != nil && !isHighlighted
-                    let strokeW: CGFloat = isHighlighted ? 9.2 : baseLineW
+                    let strokeW: CGFloat = isHighlighted ? 8.6 : baseLineW
                     let color = isDimmed ? item.color.opacity(0.32) : item.color
 
                     var p = Path()
@@ -1447,99 +2088,131 @@ private struct DonutChartView: View {
 
             VStack(spacing: 0.5) {
                 Text(centerTop)
-                    .font(.system(size: 11.5, weight: .bold))
+                    .font(.system(size: 10.8, weight: .bold))
                     .tracking(-0.3)
                     .monospacedDigit()
                     .foregroundStyle(theme.text)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.72)
+                    .minimumScaleFactor(0.70)
                 Text(centerBottom)
-                    .font(.system(size: 7.5, weight: .medium))
+                    .font(.system(size: 7.2, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(theme.text3)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 9)
         }
     }
 }
 
-// MARK: - Single-Canvas Daily Strip (1 View Instead of 18 Views Per Project Row)
+// MARK: - Proportional Blended Area Sparkline with Per-Bucket Hover Tooltip
 
-private struct ProjectDailyStripCanvas: View {
-    let dailyTokens: [Int]
-    let barColor: Color
-    let emptyColor: Color
+private struct BlendedAreaSpark: View {
+    let values: [DualSplitValue]
+    let labels: [String]
+    let providerFilter: ProviderFilter
+    let fallbackColor: Color
+    let theme: PulsePalette
+    let ownerID: String
+    let formatValue: (Double) -> String
 
-    var body: some View {
-        Canvas { ctx, size in
-            let n = dailyTokens.count
-            guard n > 0, size.width > 4, size.height > 1 else { return }
-            let pMax = Double(max(1, dailyTokens.max() ?? 1))
-            let gap: CGFloat = 1.5
-            let cellW = max(1.0, (size.width - gap * CGFloat(n - 1)) / CGFloat(n))
-            for i in 0..<n {
-                let x = CGFloat(i) * (cellW + gap)
-                let rect = CGRect(x: x, y: 0, width: cellW, height: size.height)
-                let path = Path(roundedRect: rect, cornerRadius: 1.5, style: .continuous)
-                let v = dailyTokens[i]
-                if v > 0 {
-                    let intensity = max(0.24, min(1.0, Double(v) / pMax))
-                    ctx.fill(path, with: .color(barColor.opacity(intensity)))
-                } else {
-                    ctx.fill(path, with: .color(emptyColor))
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Cohesive Gradient Area Sparkline
-
-private struct MiniAreaSpark: View {
-    let values: [Double]
-    let color: Color
+    @State private var hoveredIdx: Int? = nil
 
     var body: some View {
-        Canvas { ctx, size in
+        GeometryReader { geo in
             let count = values.count
-            guard count >= 2, size.width > 4, size.height > 4 else { return }
-            let maxV = max(1e-6, values.max() ?? 1)
-            let hasSignal = (values.max() ?? 0) > 0
-            let step = size.width / CGFloat(count - 1)
+            let step = count >= 2 ? geo.size.width / CGFloat(count - 1) : geo.size.width
 
-            var line = Path()
-            for (i, v) in values.enumerated() {
-                let x = CGFloat(i) * step
-                let ratio = hasSignal ? CGFloat(min(1.0, max(0.0, v / maxV))) : 0
-                let y = size.height - 1.5 - (size.height - 3.5) * ratio
-                if i == 0 {
-                    line.move(to: CGPoint(x: x, y: y))
-                } else {
-                    line.addLine(to: CGPoint(x: x, y: y))
+            Canvas { ctx, size in
+                guard count >= 2, size.width > 4, size.height > 4 else { return }
+                let totals = values.map(\.total)
+                let maxV = max(1e-6, totals.max() ?? 1)
+                let hasSignal = (totals.max() ?? 0) > 0
+
+                var line = Path()
+                var stops: [Gradient.Stop] = []
+                stops.reserveCapacity(count)
+
+                for i in 0..<count {
+                    let x = CGFloat(i) * step
+                    let v = values[i]
+                    let ratio = hasSignal ? CGFloat(min(1.0, max(0.0, v.total / maxV))) : 0
+                    let y = size.height - 1.5 - (size.height - 3.5) * ratio
+                    if i == 0 {
+                        line.move(to: CGPoint(x: x, y: y))
+                    } else {
+                        line.addLine(to: CGPoint(x: x, y: y))
+                    }
+
+                    let bucketColor: Color
+                    switch providerFilter {
+                    case .gpt: bucketColor = theme.emerald
+                    case .gemini: bucketColor = theme.violet
+                    case .all, .claude:
+                        bucketColor = v.total > 0
+                            ? AIProviderBlend.mixColor(gpt: v.gpt, gemini: v.gemini, isDark: theme.isDark, defaultFilter: .all)
+                            : fallbackColor
+                    }
+                    stops.append(Gradient.Stop(color: bucketColor, location: CGFloat(i) / CGFloat(count - 1)))
+                }
+
+                let horizGrad = Gradient(stops: stops)
+
+                if hasSignal {
+                    var area = line
+                    area.addLine(to: CGPoint(x: size.width, y: size.height))
+                    area.addLine(to: CGPoint(x: 0, y: size.height))
+                    area.closeSubpath()
+                    let fillStops = stops.map { Gradient.Stop(color: $0.color.opacity(0.20), location: $0.location) }
+                    ctx.fill(
+                        area,
+                        with: .linearGradient(
+                            Gradient(stops: fillStops),
+                            startPoint: CGPoint(x: 0, y: 0),
+                            endPoint: CGPoint(x: size.width, y: 0)
+                        )
+                    )
+                }
+
+                ctx.stroke(
+                    line,
+                    with: hasSignal
+                        ? .linearGradient(horizGrad, startPoint: CGPoint(x: 0, y: 0), endPoint: CGPoint(x: size.width, y: 0))
+                        : .color(fallbackColor.opacity(0.28)),
+                    style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
+                )
+
+                if let hIdx = hoveredIdx, hIdx >= 0, hIdx < count {
+                    let v = values[hIdx]
+                    let ratio = hasSignal ? CGFloat(min(1.0, max(0.0, v.total / maxV))) : 0
+                    let hx = CGFloat(hIdx) * step
+                    let hy = size.height - 1.5 - (size.height - 3.5) * ratio
+                    let dotColor = AIProviderBlend.mixColor(gpt: v.gpt, gemini: v.gemini, isDark: theme.isDark, defaultFilter: providerFilter)
+                    let dotRect = CGRect(x: hx - 2.4, y: hy - 2.4, width: 4.8, height: 4.8)
+                    ctx.fill(Path(ellipseIn: dotRect), with: .color(dotColor))
                 }
             }
-
-            if hasSignal {
-                var area = line
-                area.addLine(to: CGPoint(x: size.width, y: size.height))
-                area.addLine(to: CGPoint(x: 0, y: size.height))
-                area.closeSubpath()
-                ctx.fill(
-                    area,
-                    with: .linearGradient(
-                        Gradient(colors: [color.opacity(0.22), color.opacity(0.01)]),
-                        startPoint: CGPoint(x: 0, y: 0),
-                        endPoint: CGPoint(x: 0, y: size.height)
-                    )
-                )
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc):
+                    guard count >= 2 else { return }
+                    let idx = min(count - 1, max(0, Int((loc.x / max(1, step)).rounded())))
+                    if hoveredIdx != idx { hoveredIdx = idx }
+                    let v = values[idx]
+                    let lbl = idx < labels.count ? labels[idx] : ""
+                    let gColor = AIProviderBlend.nsEmerald(isDark: theme.isDark)
+                    let mColor = AIProviderBlend.nsViolet(isDark: theme.isDark)
+                    FloatingTooltip.shared.showLines([
+                        TooltipDetailLine("\(lbl) · 合计 \(formatValue(v.total))", bold: true),
+                        TooltipDetailLine("GPT: \(formatValue(v.gpt))", color: gColor),
+                        TooltipDetailLine("Gemini: \(formatValue(v.gemini))", color: mColor)
+                    ], ownerID: ownerID, isDark: theme.isDark)
+                case .ended:
+                    hoveredIdx = nil
+                    FloatingTooltip.shared.hide(ownerID: ownerID)
+                }
             }
-
-            ctx.stroke(
-                line,
-                with: .color(hasSignal ? color.opacity(0.9) : color.opacity(0.28)),
-                style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
-            )
         }
     }
 }

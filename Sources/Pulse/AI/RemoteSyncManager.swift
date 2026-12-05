@@ -59,12 +59,19 @@ final class RemoteSyncManager: ObservableObject {
     var enabledHosts: [String] { enabled }
     var cachedSnapshots: [CollectorSnapshot] { enabled.compactMap { snapshots[$0] } }
 
-    // An hourly bucket has one representative timestamp. Evaluate its rolling
-    // window at the last observation on that host, as the collector did.
+    // An hourly bucket has one representative timestamp. Only shift the rolling 24h cutoff
+    // for hosts synced within the last 2 hours so stale offline caches never pollute "Today".
     var rollingDayStarts: [String: Date] {
+        let now = Date()
+        let wallCutoff = now.addingTimeInterval(-86400)
+        let maxClockSkew = now.addingTimeInterval(-86400 - 3600)
         var starts = [String: Date]()
         for status in statuses where etags[status.host] != nil {
-            starts[status.host] = status.lastSyncAt?.addingTimeInterval(-86400)
+            if let syncAt = status.lastSyncAt, now.timeIntervalSince(syncAt) <= 7200 {
+                starts[status.host] = max(maxClockSkew, syncAt.addingTimeInterval(-86400))
+            } else {
+                starts[status.host] = wallCutoff
+            }
         }
         return starts
     }

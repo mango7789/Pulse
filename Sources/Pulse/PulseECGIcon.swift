@@ -5,8 +5,7 @@ import Foundation
 enum PulseECGIcon {
     struct WavePalette {
         let baseTrack: NSColor
-        let trailAccent: NSColor
-        let leadAccent: NSColor
+        let midGlow: NSColor
         let crestPeak: NSColor
         let railTint: NSColor
     }
@@ -16,59 +15,54 @@ enum PulseECGIcon {
         let hasGemini = providers.contains(.gemini) || providers.isEmpty
 
         if hasGPT && hasGemini {
+            // Blended GPT Emerald -> Gemini Violet slider (no white bleach)
             if isDark {
                 return WavePalette(
-                    baseTrack: NSColor(calibratedRed: 0.24, green: 0.78, blue: 0.92, alpha: 0.96),
-                    trailAccent: NSColor(calibratedRed: 0.12, green: 0.88, blue: 0.60, alpha: 1.0),
-                    leadAccent: NSColor(calibratedRed: 0.58, green: 0.46, blue: 1.00, alpha: 1.0),
-                    crestPeak: NSColor.white,
-                    railTint: NSColor(calibratedRed: 0.34, green: 0.74, blue: 0.96, alpha: 0.36)
+                    baseTrack: NSColor(calibratedRed: 0.30, green: 0.56, blue: 0.78, alpha: 0.72),
+                    midGlow: NSColor(calibratedRed: 0.16, green: 0.88, blue: 0.62, alpha: 1.0),
+                    crestPeak: NSColor(calibratedRed: 0.76, green: 0.58, blue: 1.00, alpha: 1.0),
+                    railTint: NSColor(calibratedRed: 0.36, green: 0.60, blue: 0.84, alpha: 0.28)
                 )
             } else {
                 return WavePalette(
-                    baseTrack: NSColor(calibratedRed: 0.06, green: 0.44, blue: 0.78, alpha: 0.92),
-                    trailAccent: NSColor(calibratedRed: 0.02, green: 0.66, blue: 0.46, alpha: 1.0),
-                    leadAccent: NSColor(calibratedRed: 0.42, green: 0.32, blue: 0.96, alpha: 1.0),
-                    crestPeak: NSColor(calibratedRed: 0.82, green: 0.96, blue: 1.00, alpha: 1.0),
-                    railTint: NSColor(calibratedRed: 0.06, green: 0.44, blue: 0.78, alpha: 0.26)
+                    baseTrack: NSColor(calibratedRed: 0.16, green: 0.36, blue: 0.62, alpha: 0.52),
+                    midGlow: NSColor(calibratedRed: 0.02, green: 0.62, blue: 0.43, alpha: 1.0),
+                    crestPeak: NSColor(calibratedRed: 0.54, green: 0.34, blue: 0.96, alpha: 1.0),
+                    railTint: NSColor(calibratedRed: 0.18, green: 0.38, blue: 0.66, alpha: 0.20)
                 )
             }
         } else if hasGPT {
-            // D: Saturated vivid emerald-jade base digits + mint glow & pure white slider
+            // Pure Emerald Green monochrome wave: calm jade base -> vivid neon mint-emerald crest (no white, no blue)
             if isDark {
                 return WavePalette(
-                    baseTrack: NSColor(calibratedRed: 0.08, green: 0.84, blue: 0.56, alpha: 0.96),
-                    trailAccent: NSColor(calibratedRed: 0.16, green: 0.93, blue: 0.64, alpha: 1.0),
-                    leadAccent: NSColor(calibratedRed: 0.46, green: 0.98, blue: 0.78, alpha: 1.0),
-                    crestPeak: NSColor.white,
-                    railTint: NSColor(calibratedRed: 0.10, green: 0.84, blue: 0.56, alpha: 0.36)
+                    baseTrack: NSColor(calibratedRed: 0.08, green: 0.66, blue: 0.45, alpha: 0.68),
+                    midGlow: NSColor(calibratedRed: 0.14, green: 0.86, blue: 0.58, alpha: 0.96),
+                    crestPeak: NSColor(calibratedRed: 0.38, green: 0.99, blue: 0.72, alpha: 1.0),
+                    railTint: NSColor(calibratedRed: 0.10, green: 0.72, blue: 0.48, alpha: 0.28)
                 )
             } else {
                 return WavePalette(
-                    baseTrack: NSColor(calibratedRed: 0.02, green: 0.56, blue: 0.37, alpha: 0.92),
-                    trailAccent: NSColor(calibratedRed: 0.04, green: 0.72, blue: 0.48, alpha: 1.0),
-                    leadAccent: NSColor(calibratedRed: 0.14, green: 0.86, blue: 0.60, alpha: 1.0),
-                    crestPeak: NSColor(calibratedRed: 0.82, green: 1.00, blue: 0.92, alpha: 1.0),
-                    railTint: NSColor(calibratedRed: 0.02, green: 0.56, blue: 0.37, alpha: 0.26)
+                    baseTrack: NSColor(calibratedRed: 0.03, green: 0.48, blue: 0.33, alpha: 0.46),
+                    midGlow: NSColor(calibratedRed: 0.02, green: 0.62, blue: 0.42, alpha: 0.88),
+                    crestPeak: NSColor(calibratedRed: 0.02, green: 0.74, blue: 0.49, alpha: 1.0),
+                    railTint: NSColor(calibratedRed: 0.02, green: 0.56, blue: 0.38, alpha: 0.20)
                 )
             }
         } else {
-            // B: Saturated Gemini indigo-violet base digits (distinct from teal wallpaper & white slider) + aurora & white slider
+            // Pure Violet Purple monochrome wave: calm royal-violet base -> luminous neon-lavender crest (no blue, no white)
             if isDark {
                 return WavePalette(
-                    baseTrack: NSColor(calibratedRed: 0.52, green: 0.45, blue: 1.00, alpha: 0.96),
-                    trailAccent: NSColor(calibratedRed: 0.68, green: 0.48, blue: 1.00, alpha: 1.0),
-                    leadAccent: NSColor(calibratedRed: 0.32, green: 0.78, blue: 1.00, alpha: 1.0),
-                    crestPeak: NSColor.white,
-                    railTint: NSColor(calibratedRed: 0.54, green: 0.48, blue: 1.00, alpha: 0.38)
+                    baseTrack: NSColor(calibratedRed: 0.54, green: 0.40, blue: 0.94, alpha: 0.70),
+                    midGlow: NSColor(calibratedRed: 0.68, green: 0.52, blue: 0.99, alpha: 0.96),
+                    crestPeak: NSColor(calibratedRed: 0.85, green: 0.70, blue: 1.00, alpha: 1.0),
+                    railTint: NSColor(calibratedRed: 0.58, green: 0.44, blue: 0.96, alpha: 0.28)
                 )
             } else {
                 return WavePalette(
-                    baseTrack: NSColor(calibratedRed: 0.28, green: 0.24, blue: 0.88, alpha: 0.92),
-                    trailAccent: NSColor(calibratedRed: 0.48, green: 0.30, blue: 0.96, alpha: 1.0),
-                    leadAccent: NSColor(calibratedRed: 0.10, green: 0.58, blue: 1.00, alpha: 1.0),
-                    crestPeak: NSColor(calibratedRed: 0.86, green: 0.94, blue: 1.00, alpha: 1.0),
-                    railTint: NSColor(calibratedRed: 0.28, green: 0.24, blue: 0.88, alpha: 0.26)
+                    baseTrack: NSColor(calibratedRed: 0.44, green: 0.26, blue: 0.86, alpha: 0.46),
+                    midGlow: NSColor(calibratedRed: 0.52, green: 0.32, blue: 0.94, alpha: 0.88),
+                    crestPeak: NSColor(calibratedRed: 0.60, green: 0.36, blue: 0.98, alpha: 1.0),
+                    railTint: NSColor(calibratedRed: 0.48, green: 0.30, blue: 0.90, alpha: 0.20)
                 )
             }
         }
@@ -96,27 +90,26 @@ enum PulseECGIcon {
         let pxH = max(1, Int(ceil(height * scale)))
         let cs = CGColorSpaceCreateDeviceRGB()
 
-        let waveW = max(15.0, width * 0.46)
+        let waveW = max(16.0, width * 0.50)
         let travel = width + waveW + 4.0
 
         let textGradColors: [CGColor] = [
             palette.baseTrack.cgColor,
-            palette.trailAccent.cgColor,
-            palette.leadAccent.cgColor,
+            palette.midGlow.cgColor,
             palette.crestPeak.cgColor,
+            palette.midGlow.cgColor,
             palette.baseTrack.cgColor
         ]
-        let textGradLocs: [CGFloat] = [0.00, 0.34, 0.64, 0.84, 1.00]
+        let textGradLocs: [CGFloat] = [0.00, 0.38, 0.74, 0.91, 1.00]
         let textGrad = CGGradient(colorsSpace: cs, colors: textGradColors as CFArray, locations: textGradLocs)
 
         let barGradColors: [CGColor] = [
-            palette.trailAccent.withAlphaComponent(0.0).cgColor,
-            palette.trailAccent.withAlphaComponent(0.92).cgColor,
-            palette.leadAccent.withAlphaComponent(0.98).cgColor,
+            palette.midGlow.withAlphaComponent(0.0).cgColor,
+            palette.midGlow.withAlphaComponent(0.85).cgColor,
             palette.crestPeak.withAlphaComponent(1.0).cgColor,
-            palette.crestPeak.withAlphaComponent(0.0).cgColor
+            palette.midGlow.withAlphaComponent(0.0).cgColor
         ]
-        let barGradLocs: [CGFloat] = [0.00, 0.40, 0.72, 0.88, 1.00]
+        let barGradLocs: [CGFloat] = [0.00, 0.48, 0.84, 1.00]
         let barGrad = CGGradient(colorsSpace: cs, colors: barGradColors as CFArray, locations: barGradLocs)
 
         let barH: CGFloat = 1.9
