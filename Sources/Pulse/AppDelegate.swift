@@ -88,7 +88,7 @@ private final class MenuBarMetricSlot {
     let bottomLabel: NSTextField
     var lastColorBucket: Int = -1
 
-    init(topText: String, bottomText: String, monoBottom: Bool) {
+    init(topText: String, bottomText: String, monoBottom: Bool, widthTemplate: String? = nil) {
         let top = Self.makeLabel(topText, size: 9.4, weight: .medium, alpha: 0.88, monospaced: true)
         let bot = Self.makeLabel(bottomText, size: 7.9, weight: .regular, alpha: 0.72, monospaced: monoBottom)
 
@@ -97,6 +97,12 @@ private final class MenuBarMetricSlot {
         st.alignment = .centerX
         st.spacing = -1.5
         st.detachesHiddenViews = true
+
+        if let template = widthTemplate {
+            let probe = Self.makeLabel(template, size: 9.4, weight: .medium, alpha: 1.0, monospaced: true)
+            let minW = ceil(probe.intrinsicContentSize.width)
+            st.widthAnchor.constraint(greaterThanOrEqualToConstant: minW).isActive = true
+        }
 
         self.stack = st
         self.topLabel = top
@@ -258,11 +264,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             spark.isHidden = !monitor.showMenuBarSparkline
             self.sparklineView = spark
 
-            let cpuSlot = MenuBarMetricSlot(topText: "--%", bottomText: "CPU", monoBottom: false)
-            let memSlot = MenuBarMetricSlot(topText: "--%", bottomText: "MEM", monoBottom: false)
-            let netSlot = MenuBarMetricSlot(topText: "↓0K", bottomText: "↑0K", monoBottom: true)
-            let pwrSlot = MenuBarMetricSlot(topText: "--W", bottomText: "--°C", monoBottom: true)
-            let batSlot = MenuBarMetricSlot(topText: "--%", bottomText: "BAT", monoBottom: false)
+            let cpuSlot = MenuBarMetricSlot(topText: "--%", bottomText: "CPU", monoBottom: false, widthTemplate: "100%")
+            let memSlot = MenuBarMetricSlot(topText: "--%", bottomText: "MEM", monoBottom: false, widthTemplate: "100%")
+            let netSlot = MenuBarMetricSlot(topText: "↓0K", bottomText: "↑0K", monoBottom: true, widthTemplate: "↓999K")
+            let pwrSlot = MenuBarMetricSlot(topText: "--W", bottomText: "--°C", monoBottom: true, widthTemplate: "99.9W")
+            let batSlot = MenuBarMetricSlot(topText: "--%", bottomText: "BAT", monoBottom: false, widthTemplate: "100%")
 
             slots = [
                 .cpu: cpuSlot,

@@ -653,7 +653,7 @@ struct AIDashboardView: View {
                         modelDistributionCard(data: data)
                         projectUsageCard(data: data)
                     }
-                    .frame(height: 167)
+                    .frame(height: 204)
                 }
                 .opacity(showServersPanel ? 0.18 : 1.0)
                 .allowsHitTesting(!showServersPanel)
@@ -675,7 +675,7 @@ struct AIDashboardView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .topTrailing)))
                 }
             }
-            .frame(height: 425)
+            .frame(height: 462)
             .animation(.easeOut(duration: 0.14), value: showServersPanel)
         }
         .onAppear { scheduleRecompute(immediateIfSmall: true) }
@@ -1162,7 +1162,7 @@ struct AIDashboardView: View {
                         centerBottom: centerBottom,
                         theme: theme
                     )
-                    .frame(width: 64, height: 64)
+                    .frame(width: 70, height: 70)
 
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(spacing: 3.0) {
@@ -1283,7 +1283,7 @@ struct AIDashboardView: View {
                 .frame(maxHeight: .infinity)
                 .mask(
                     LinearGradient(
-                        stops: data.projects.count > 5
+                        stops: data.projects.count > 6
                             ? [
                                 .init(color: .black, location: 0.0),
                                 .init(color: .black, location: 0.90),

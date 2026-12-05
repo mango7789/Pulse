@@ -19,6 +19,14 @@ if CommandLine.arguments.contains("--probe") {
     exit(0)
 }
 
+// Optional offscreen preview capture:
+// `Pulse --capture-previews <dir> [--warmup 12] [--appearance light|dark] [--settings on|off] [--tab all|system|model] [--format jpg|png]`
+if CommandLine.arguments.contains("--capture-previews") {
+    MainActor.assumeIsolated {
+        PreviewCaptureRunner.run(args: CommandLine.arguments)
+    }
+}
+
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = AppDelegate()

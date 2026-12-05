@@ -292,6 +292,7 @@ struct DashboardSnapshot: Sendable {
     var processes = ProcessSnapshot()
     var bluetoothDevices: [BluetoothBatteryDevice] = []
     var uptimeText: String = Formatters.uptime()
+    var bootTimeText: String = Formatters.bootTimeText()
 }
 
 // MARK: - Formatters
@@ -350,8 +351,18 @@ enum Formatters {
         return String(format: "%.1f W", value)
     }
 
+    static func bootDate() -> Date {
+        var tv = timeval()
+        var size = MemoryLayout<timeval>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
+        if sysctl(&mib, 2, &tv, &size, nil, 0) == 0, tv.tv_sec > 0 {
+            return Date(timeIntervalSince1970: Double(tv.tv_sec) + Double(tv.tv_usec) / 1_000_000.0)
+        }
+        return Date(timeIntervalSinceNow: -ProcessInfo.processInfo.systemUptime)
+    }
+
     static func uptime() -> String {
-        let secs = Int(ProcessInfo.processInfo.systemUptime)
+        let secs = max(0, Int(Date().timeIntervalSince(bootDate())))
         let days = secs / 86400
         let hours = (secs % 86400) / 3600
         let mins = (secs % 3600) / 60
@@ -361,6 +372,15 @@ enum Formatters {
             return "\(hours)小时 \(mins)分"
         }
         return "\(mins)分钟"
+    }
+
+    static func bootTimeText() -> String {
+        let boot = bootDate()
+        let cal = Calendar.current
+        let sameYear = cal.component(.year, from: boot) == cal.component(.year, from: Date())
+        let fmt = DateFormatter()
+        fmt.dateFormat = sameYear ? "MM/dd HH:mm" : "yyyy/MM/dd HH:mm"
+        return fmt.string(from: boot)
     }
 
     static func chipBrand() -> String {

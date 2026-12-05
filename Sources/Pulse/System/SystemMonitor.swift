@@ -229,6 +229,7 @@ private final class SamplingBackend: @unchecked Sendable {
                 : ProcessSnapshot()
             let btDevices = bluetoothCollector.sample()
             let up = Formatters.uptime()
+            let bootText = Formatters.bootTimeText()
             let roundedCPU = min(100, max(0, Int(cpuSnap.totalPercent.rounded())))
 
             if showSparkline {
@@ -255,7 +256,8 @@ private final class SamplingBackend: @unchecked Sendable {
                 battery: batSnap,
                 processes: procSnap,
                 bluetoothDevices: btDevices,
-                uptimeText: up
+                uptimeText: up,
+                bootTimeText: bootText
             )
 
             let reading = normalizeForDiff(

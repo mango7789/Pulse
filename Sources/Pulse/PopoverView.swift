@@ -232,6 +232,13 @@ struct PopoverView: View {
                             onOpenBluetooth: { monitor.openBluetoothSettings() }
                         )
                     }
+
+                    UptimeBarSection(
+                        uptimeText: snap.uptimeText,
+                        bootTimeText: snap.bootTimeText,
+                        theme: t
+                    )
+                    .frame(height: 30)
                 } else {
                     AIDashboardView(
                         engine: aiEngine,
@@ -462,7 +469,7 @@ private struct CPUCardSection: View {
                     .font(.system(size: 15.5, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(theme.percentColor(displayedTotal))
-                    .frame(minWidth: 34, alignment: .trailing)
+                    .frame(minWidth: 42, alignment: .trailing)
             }
 
             if showProcesses {
@@ -2418,5 +2425,52 @@ private struct BluetoothBarSection: View {
             )
         }
         .buttonStyle(.plain)
+    }
+}
+
+// MARK: - System Uptime & Boot Time Footer Bar
+
+private struct UptimeBarSection: View {
+    let uptimeText: String
+    let bootTimeText: String
+    let theme: PulsePalette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "clock")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.sky)
+                Text("开机时间")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(theme.text)
+            }
+
+            Text("已运行 \(uptimeText)")
+                .font(.system(size: 10.5, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(theme.text2)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 4) {
+                Text("上次开机")
+                    .font(.system(size: 10))
+                    .foregroundStyle(theme.text3)
+                Text(bootTimeText)
+                    .font(.system(size: 10, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.text2)
+            }
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 11)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(theme.border, lineWidth: 1)
+        )
     }
 }
