@@ -1236,7 +1236,13 @@ private struct RemoteHostRow: View {
     }
 }
 
-// MARK: - Single-Canvas Full-History Scrollable Heatmap (1 View Instead of 500+ Views!)
+// MARK: - Tiled LazyHStack Scrollable Heatmap (<1 MB VRAM Instead of 82 MB Wide Texture!)
+
+private struct HeatmapChunkRange: Identifiable {
+    let id: Int
+    let startDay: Int
+    let endDay: Int // exclusive
+}
 
 private struct UsageHeatmapCanvas: View {
     let dayLabels: [String]
@@ -1247,9 +1253,31 @@ private struct UsageHeatmapCanvas: View {
     @Binding var selectedDay: Int?
     let theme: PulsePalette
 
+    private static func makeChunks(totalDays: Int) -> [HeatmapChunkRange] {
+        guard totalDays > 0 else { return [] }
+        if totalDays <= 24 {
+            return [HeatmapChunkRange(id: 0, startDay: 0, endDay: totalDays)]
+        }
+        // Offset chunk seams by 3 days from 7-day tick multiples so MM/dd labels never touch tile edges
+        var reversed: [(Int, Int)] = []
+        var end = totalDays
+        var isFirstRightChunk = true
+        while end > 0 {
+            let span = isFirstRightChunk ? 17 : 14
+            isFirstRightChunk = false
+            let start = max(0, end - span)
+            reversed.append((start, end))
+            end = start
+        }
+        return reversed.reversed().enumerated().map { idx, pair in
+            HeatmapChunkRange(id: idx, startDay: pair.0, endDay: pair.1)
+        }
+    }
+
     var body: some View {
         let days = dayLabels.count
         let maxV = max(1e-6, maxValue)
+        let chunks = Self.makeChunks(totalDays: days)
 
         GeometryReader { geo in
             let horizontalPad: CGFloat = 4
@@ -1263,85 +1291,97 @@ private struct UsageHeatmapCanvas: View {
             let cellW = max(14.5, minFillW)
             let stepX = cellW + colSpacing
             let stepY = cellH + rowSpacing
-            let contentW = horizontalPad * 2 + CGFloat(max(1, days)) * cellW + CGFloat(max(0, days - 1)) * colSpacing
 
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    ZStack(alignment: .trailing) {
-                        Canvas { ctx, size in
-                            for day in 0..<days {
-                                let x = horizontalPad + CGFloat(day) * stepX
-                                let isDaySelected = selectedDay == day
-                                let distFromEnd = (days - 1) - day
-                                let showTick = (distFromEnd % 7 == 0) || day == 0
+                    LazyHStack(spacing: 0) {
+                        ForEach(chunks) { chunk in
+                            let isFirst = chunk.startDay == 0
+                            let isLast = chunk.endDay == days
+                            let count = chunk.endDay - chunk.startDay
+                            let leadPad: CGFloat = isFirst ? horizontalPad : 0
+                            let trailPad: CGFloat = isLast ? horizontalPad : colSpacing
+                            let tileW = leadPad + CGFloat(count) * cellW + CGFloat(max(0, count - 1)) * colSpacing + trailPad
 
-                                for slot in 0..<6 {
-                                    let y = CGFloat(slot) * stepY
-                                    let rect = CGRect(x: x, y: y, width: cellW, height: cellH)
-                                    let val = grid[day][slot]
-                                    let norm = val > 0 ? pow(min(1.0, val / maxV), 0.52) : 0
-                                    let path = Path(roundedRect: rect, cornerRadius: 2.5, style: .continuous)
+                            Canvas { ctx, _ in
+                                for localIdx in 0..<count {
+                                    let day = chunk.startDay + localIdx
+                                    let x = leadPad + CGFloat(localIdx) * stepX
+                                    let isDaySelected = selectedDay == day
+                                    let distFromEnd = (days - 1) - day
+                                    let showTick = (distFromEnd % 7 == 0) || day == 0
 
-                                    ctx.fill(path, with: .color(val > 0 ? tint.opacity(0.18 + 0.82 * norm) : theme.surface2))
+                                    for slot in 0..<6 {
+                                        let y = CGFloat(slot) * stepY
+                                        let rect = CGRect(x: x, y: y, width: cellW, height: cellH)
+                                        let val = grid[day][slot]
+                                        let norm = val > 0 ? pow(min(1.0, val / maxV), 0.52) : 0
+                                        let path = Path(roundedRect: rect, cornerRadius: 2.5, style: .continuous)
 
-                                    let isHover = hoveredCell?.day == day && hoveredCell?.slot == slot
-                                    if isHover {
-                                        ctx.stroke(path, with: .color(theme.text), lineWidth: 1.1)
-                                    } else if isDaySelected {
-                                        ctx.stroke(path, with: .color(tint.opacity(0.78)), lineWidth: 0.85)
+                                        ctx.fill(path, with: .color(val > 0 ? tint.opacity(0.18 + 0.82 * norm) : theme.surface2))
+
+                                        let isHover = hoveredCell?.day == day && hoveredCell?.slot == slot
+                                        if isHover {
+                                            ctx.stroke(path, with: .color(theme.text), lineWidth: 1.1)
+                                        } else if isDaySelected {
+                                            ctx.stroke(path, with: .color(tint.opacity(0.78)), lineWidth: 0.85)
+                                        }
                                     }
-                                }
 
-                                if showTick && (day == 0 ? distFromEnd >= 4 : true) {
-                                    let text = Text(dayLabels[day])
-                                        .font(.system(size: 7.8).monospacedDigit())
-                                        .foregroundStyle(isDaySelected ? tint : theme.text3)
-                                    let labelY = gridH + 7.5
-                                    if day == days - 1 {
-                                        ctx.draw(text, at: CGPoint(x: x + cellW, y: labelY), anchor: .trailing)
-                                    } else if day == 0 {
-                                        ctx.draw(text, at: CGPoint(x: x, y: labelY), anchor: .leading)
-                                    } else {
-                                        ctx.draw(text, at: CGPoint(x: x + cellW * 0.5, y: labelY), anchor: .center)
+                                    if showTick && (day == 0 ? distFromEnd >= 4 : true) {
+                                        let text = Text(dayLabels[day])
+                                            .font(.system(size: 7.8).monospacedDigit())
+                                            .foregroundStyle(isDaySelected ? tint : theme.text3)
+                                        let labelY = gridH + 7.5
+                                        if day == days - 1 {
+                                            ctx.draw(text, at: CGPoint(x: x + cellW, y: labelY), anchor: .trailing)
+                                        } else if day == 0 {
+                                            ctx.draw(text, at: CGPoint(x: x, y: labelY), anchor: .leading)
+                                        } else {
+                                            ctx.draw(text, at: CGPoint(x: x + cellW * 0.5, y: labelY), anchor: .center)
+                                        }
                                     }
                                 }
                             }
-                        }
-                        .frame(width: contentW, height: geo.size.height)
-                        .contentShape(Rectangle())
-                        .onContinuousHover { phase in
-                            switch phase {
-                            case .active(let loc):
-                                let relX = loc.x - horizontalPad
-                                guard days > 0, relX >= 0, loc.y >= 0, loc.y <= gridH else {
-                                    if hoveredCell != nil { hoveredCell = nil }
-                                    return
-                                }
-                                let d = Int(relX / stepX)
-                                let s = Int(loc.y / stepY)
-                                if d >= 0 && d < days && s >= 0 && s < 6 {
-                                    if hoveredCell?.day != d || hoveredCell?.slot != s {
-                                        hoveredCell = (d, s)
+                            .frame(width: tileW, height: geo.size.height)
+                            .contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active(let loc):
+                                    let relX = loc.x - leadPad
+                                    guard count > 0, relX >= 0, loc.y >= 0, loc.y <= gridH else {
+                                        if let h = hoveredCell, h.day >= chunk.startDay && h.day < chunk.endDay {
+                                            hoveredCell = nil
+                                        }
+                                        return
                                     }
-                                } else if hoveredCell != nil {
-                                    hoveredCell = nil
+                                    let localIdx = Int(relX / stepX)
+                                    let s = Int(loc.y / stepY)
+                                    let d = chunk.startDay + localIdx
+                                    if localIdx >= 0 && localIdx < count && s >= 0 && s < 6 {
+                                        if hoveredCell?.day != d || hoveredCell?.slot != s {
+                                            hoveredCell = (d, s)
+                                        }
+                                    } else if let h = hoveredCell, h.day >= chunk.startDay && h.day < chunk.endDay {
+                                        hoveredCell = nil
+                                    }
+                                case .ended:
+                                    if let h = hoveredCell, h.day >= chunk.startDay && h.day < chunk.endDay {
+                                        hoveredCell = nil
+                                    }
                                 }
-                            case .ended:
-                                if hoveredCell != nil { hoveredCell = nil }
                             }
-                        }
-                        .onTapGesture { loc in
-                            let relX = loc.x - horizontalPad
-                            guard days > 0, relX >= 0 else { return }
-                            let d = Int(relX / stepX)
-                            if d >= 0 && d < days {
-                                selectedDay = (selectedDay == d) ? nil : d
+                            .onTapGesture { loc in
+                                let relX = loc.x - leadPad
+                                guard count > 0, relX >= 0 else { return }
+                                let localIdx = Int(relX / stepX)
+                                if localIdx >= 0 && localIdx < count {
+                                    let d = chunk.startDay + localIdx
+                                    selectedDay = (selectedDay == d) ? nil : d
+                                }
                             }
+                            .id(isLast ? "heatmap-end" : "heatmap-chunk-\(chunk.id)")
                         }
-
-                        Color.clear
-                            .frame(width: 1, height: 1)
-                            .id("heatmap-end")
                     }
                 }
                 .defaultScrollAnchor(.trailing)

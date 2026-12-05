@@ -10,6 +10,9 @@ if CommandLine.arguments.contains("--probe") {
     let totalTok = allRecords.reduce(0) { $0 + $1.totalTokens }
     let running = allSessions.filter { $0.state.isRunning }.count
     print("Pulse Probe | Records: \(allRecords.count) | Tokens: \(AIFormatters.tokens(totalTok)) | Running: \(running)")
+    let procs = ProcessCollector().sample(limit: 5, needCPU: true, needMemory: true)
+    print("Top CPU:", procs.topCPU.map { "\($0.name)(\(String(format: "%.1f%%", $0.cpuPercent)))" }.joined(separator: ", "))
+    print("Top Mem:", procs.topMemory.map { "\($0.name)(\(Formatters.bytes($0.memoryBytes)))" }.joined(separator: ", "))
     exit(0)
 }
 

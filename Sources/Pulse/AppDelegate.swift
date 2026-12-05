@@ -303,9 +303,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             forName: showPopoverNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let isClose = (note.userInfo?["action"] as? String) == "close"
             MainActor.assumeIsolated {
-                if let self, self.popover?.isShown != true {
+                guard let self else { return }
+                if isClose {
+                    self.closePopover()
+                } else if self.popover?.isShown != true {
                     self.togglePopover()
                 }
             }

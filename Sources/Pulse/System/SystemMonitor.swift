@@ -22,7 +22,8 @@ private final class SamplingBackend: @unchecked Sendable {
 
     private var timer: DispatchSourceTimer?
     private var isPopoverOpen = false
-    private var isProcessSamplingActive = false
+    private var needCPUProcesses = false
+    private var needMemoryProcesses = false
     private var isPaused = false
     private var activeMetrics: [MenuBarMetric] = [.cpu]
     private var showSparkline = false
@@ -84,18 +85,16 @@ private final class SamplingBackend: @unchecked Sendable {
         }
     }
 
-    func setProcessSamplingActive(_ active: Bool) {
+    func setProcessSampling(needCPU: Bool, needMemory: Bool) {
         queue.async { [weak self] in
-            guard let self, self.isProcessSamplingActive != active else { return }
-            self.isProcessSamplingActive = active
-            self.processCollector.resetBaseline()
-            if active && self.isPopoverOpen {
-                // Establish immediate baseline and sample delta 0.35s later for instant CPU ranking
-                _ = self.processCollector.sample(limit: 5)
-                self.queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    guard let self, self.isPopoverOpen, self.isProcessSamplingActive else { return }
-                    self.tickLocked()
-                }
+            guard let self else { return }
+            guard self.needCPUProcesses != needCPU || self.needMemoryProcesses != needMemory else { return }
+            self.needCPUProcesses = needCPU
+            self.needMemoryProcesses = needMemory
+            if !needCPU && !needMemory {
+                self.processCollector.resetBaseline()
+            } else if self.isPopoverOpen {
+                self.tickLocked()
             }
         }
     }
@@ -146,7 +145,8 @@ private final class SamplingBackend: @unchecked Sendable {
                 self.bluetoothCollector.invalidateCache()
                 self.tickLocked()
             } else {
-                self.isProcessSamplingActive = false
+                self.needCPUProcesses = false
+                self.needMemoryProcesses = false
                 self.processCollector.resetBaseline()
             }
         }
@@ -224,7 +224,9 @@ private final class SamplingBackend: @unchecked Sendable {
             let thermSnap = thermalCollector.sample()
             let netSnap = networkCollector.sampleDetailed()
             let batSnap = batteryCollector.sample()
-            let procSnap = isProcessSamplingActive ? processCollector.sample(limit: 5) : ProcessSnapshot()
+            let procSnap = (needCPUProcesses || needMemoryProcesses)
+                ? processCollector.sample(limit: 5, needCPU: needCPUProcesses, needMemory: needMemoryProcesses)
+                : ProcessSnapshot()
             let btDevices = bluetoothCollector.sample()
             let up = Formatters.uptime()
             let roundedCPU = min(100, max(0, Int(cpuSnap.totalPercent.rounded())))
@@ -486,12 +488,15 @@ final class SystemMonitor: ObservableObject {
         } else {
             activeProcessTabSources.remove(source)
         }
-        backend.setProcessSamplingActive(!activeProcessTabSources.isEmpty)
+        backend.setProcessSampling(
+            needCPU: activeProcessTabSources.contains("cpu"),
+            needMemory: activeProcessTabSources.contains("mem")
+        )
     }
 
     func releaseIdleDashboardMemory() {
         activeProcessTabSources.removeAll()
-        backend.setProcessSamplingActive(false)
+        backend.setProcessSampling(needCPU: false, needMemory: false)
         dashboard = DashboardSnapshot()
     }
 
