@@ -355,18 +355,18 @@ private final class SamplingBackend: @unchecked Sendable {
 
 @MainActor
 final class SystemMonitor: ObservableObject {
-    private static let legacyModeDefaultsKey = "Pulse.menuBarMode"
-    private static let metricsDefaultsKey = "Pulse.menuBarMetrics"
-    private static let sparklineDefaultsKey = "Pulse.showMenuBarSparkline"
-    private static let ecgDefaultsKey = "Pulse.showMenuBarECG"
-    private static let alertsDefaultsKey = "Pulse.alertsEnabled"
-    private static let appearanceDefaultsKey = "Pulse.appearanceMode"
     private static let activeTabDefaultsKey = "Pulse.activeTab"
-    private static let intervalDefaultsKey = "Pulse.refreshInterval"
+    private var isApplyingExternalConfig = false
 
     /// Single coalesced @Published state so each sample emits only ONE Combine notification.
     @Published private(set) var dashboard = DashboardSnapshot()
     @Published var isSettingsExpanded: Bool = false
+    @Published var isPopoverPinned: Bool = false {
+        didSet {
+            guard oldValue != isPopoverPinned else { return }
+            onPopoverPinChanged?(isPopoverPinned)
+        }
+    }
     @Published var activeTab: Int { // 0: System, 1: Models
         didSet {
             guard oldValue != activeTab else { return }
@@ -377,7 +377,8 @@ final class SystemMonitor: ObservableObject {
 
     @Published var showMenuBarECG: Bool {
         didSet {
-            UserDefaults.standard.set(showMenuBarECG, forKey: Self.ecgDefaultsKey)
+            guard !isApplyingExternalConfig else { return }
+            PulseConfigStore.shared.update { $0.menuBar.showModel = showMenuBarECG }
         }
     }
 
@@ -388,36 +389,56 @@ final class SystemMonitor: ObservableObject {
                 return
             }
             let ordered = orderedMenuBarMetrics
-            UserDefaults.standard.set(ordered.map(\.rawValue), forKey: Self.metricsDefaultsKey)
+            if !isApplyingExternalConfig {
+                PulseConfigStore.shared.update { $0.menuBar.metrics = ordered.map(\.rawValue) }
+            }
             syncBackendConfig()
         }
     }
 
     @Published var showMenuBarSparkline: Bool {
         didSet {
-            UserDefaults.standard.set(showMenuBarSparkline, forKey: Self.sparklineDefaultsKey)
+            if !isApplyingExternalConfig {
+                PulseConfigStore.shared.update { $0.menuBar.showSparkline = showMenuBarSparkline }
+            }
             syncBackendConfig()
         }
     }
 
     @Published var alertsEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(alertsEnabled, forKey: Self.alertsDefaultsKey)
+            if !isApplyingExternalConfig {
+                PulseConfigStore.shared.update { $0.general.alertsEnabled = alertsEnabled }
+            }
             syncBackendConfig()
         }
     }
 
     @Published var appearanceMode: AppearanceMode {
         didSet {
-            UserDefaults.standard.set(appearanceMode.rawValue, forKey: Self.appearanceDefaultsKey)
+            if !isApplyingExternalConfig {
+                PulseConfigStore.shared.update { $0.general.appearance = appearanceMode.rawValue }
+            }
             onAppearanceChanged?(appearanceMode)
         }
     }
 
     @Published var refreshInterval: RefreshIntervalOption {
         didSet {
-            UserDefaults.standard.set(refreshInterval.rawValue, forKey: Self.intervalDefaultsKey)
+            if !isApplyingExternalConfig {
+                PulseConfigStore.shared.update { $0.general.refreshInterval = refreshInterval.rawValue }
+            }
             syncBackendConfig()
+        }
+    }
+
+    @Published var hotKeyPreset: GlobalHotKeyPreset {
+        didSet {
+            guard oldValue != hotKeyPreset else { return }
+            if !isApplyingExternalConfig {
+                PulseConfigStore.shared.update { $0.general.globalHotKey = hotKeyPreset.rawValue }
+            }
+            onHotKeyPresetChanged?(hotKeyPreset)
         }
     }
 
@@ -431,6 +452,8 @@ final class SystemMonitor: ObservableObject {
     var onMenuBarUpdate: ((MenuBarReading) -> Void)?
     var onAppearanceChanged: ((AppearanceMode) -> Void)?
     var onRequestClosePopover: (() -> Void)?
+    var onPopoverPinChanged: ((Bool) -> Void)?
+    var onHotKeyPresetChanged: ((GlobalHotKeyPreset) -> Void)?
 
     private let backend = SamplingBackend()
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -438,32 +461,34 @@ final class SystemMonitor: ObservableObject {
     private var isPopoverCurrentlyOpen: Bool = false
 
     init() {
-        if let savedRaw = UserDefaults.standard.stringArray(forKey: Self.metricsDefaultsKey) {
-            let parsed = Set(savedRaw.compactMap(MenuBarMetric.init(rawValue:)))
-            self.menuBarMetrics = parsed.isEmpty ? [.cpu] : parsed
-        } else if let legacy = UserDefaults.standard.string(forKey: Self.legacyModeDefaultsKey) {
-            switch legacy {
-            case "cpu_mem": self.menuBarMetrics = [.cpu, .memory]
-            case "cpu_net": self.menuBarMetrics = [.cpu, .network]
-            case "cpu_pwr": self.menuBarMetrics = [.cpu, .power]
-            default: self.menuBarMetrics = [.cpu]
-            }
-        } else {
-            self.menuBarMetrics = [.cpu]
-        }
-
-        self.showMenuBarSparkline = UserDefaults.standard.bool(forKey: Self.sparklineDefaultsKey)
-        self.showMenuBarECG = UserDefaults.standard.object(forKey: Self.ecgDefaultsKey) as? Bool ?? true
-        self.alertsEnabled = UserDefaults.standard.bool(forKey: Self.alertsDefaultsKey)
-
-        let savedAppearance = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey)
-            .flatMap(AppearanceMode.init(rawValue:)) ?? .system
-        let savedIntervalRaw = UserDefaults.standard.double(forKey: Self.intervalDefaultsKey)
-        let savedInterval = RefreshIntervalOption(rawValue: savedIntervalRaw) ?? .normal
-
+        let cfg = PulseConfigStore.shared.config
+        let parsedMetrics = Set(cfg.menuBar.metrics.compactMap(MenuBarMetric.init(rawValue:)))
+        self.menuBarMetrics = parsedMetrics.isEmpty ? [.cpu] : parsedMetrics
+        self.showMenuBarSparkline = cfg.menuBar.showSparkline
+        self.showMenuBarECG = cfg.menuBar.showModel
+        self.alertsEnabled = cfg.general.alertsEnabled
+        self.appearanceMode = AppearanceMode(rawValue: cfg.general.appearance) ?? .system
+        self.refreshInterval = RefreshIntervalOption(rawValue: cfg.general.refreshInterval) ?? .normal
+        self.hotKeyPreset = GlobalHotKeyPreset(rawValue: cfg.general.globalHotKey) ?? .optionShiftP
         self.activeTab = UserDefaults.standard.integer(forKey: Self.activeTabDefaultsKey) == 1 ? 1 : 0
-        self.appearanceMode = savedAppearance
-        self.refreshInterval = savedInterval
+    }
+
+    func applyExternalConfig(_ cfg: PulseConfig) {
+        isApplyingExternalConfig = true
+        defer { isApplyingExternalConfig = false }
+
+        let parsedMetrics = Set(cfg.menuBar.metrics.compactMap(MenuBarMetric.init(rawValue:)))
+        let nextMetrics: Set<MenuBarMetric> = parsedMetrics.isEmpty ? [.cpu] : parsedMetrics
+        if menuBarMetrics != nextMetrics { menuBarMetrics = nextMetrics }
+        if showMenuBarSparkline != cfg.menuBar.showSparkline { showMenuBarSparkline = cfg.menuBar.showSparkline }
+        if showMenuBarECG != cfg.menuBar.showModel { showMenuBarECG = cfg.menuBar.showModel }
+        if alertsEnabled != cfg.general.alertsEnabled { alertsEnabled = cfg.general.alertsEnabled }
+        let nextAppearance = AppearanceMode(rawValue: cfg.general.appearance) ?? .system
+        if appearanceMode != nextAppearance { appearanceMode = nextAppearance }
+        let nextInterval = RefreshIntervalOption(rawValue: cfg.general.refreshInterval) ?? .normal
+        if refreshInterval != nextInterval { refreshInterval = nextInterval }
+        let nextHotKey = GlobalHotKeyPreset(rawValue: cfg.general.globalHotKey) ?? .optionShiftP
+        if hotKeyPreset != nextHotKey { hotKeyPreset = nextHotKey }
     }
 
     private func syncBackendConfig() {

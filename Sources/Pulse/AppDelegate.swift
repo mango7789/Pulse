@@ -174,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var idleTeardownWorkItem: DispatchWorkItem?
     private var cancellables = Set<AnyCancellable>()
+    private let hotKeyManager = GlobalHotKeyManager()
 
     // Pre-rendered CGImage running animation state (zero AutoLayout passes, 0 timers & 0 bytes when idle)
     private var waveTimer: Timer?
@@ -377,12 +378,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         monitor.onRequestClosePopover = { [weak self] in
             self?.closePopover()
         }
+        monitor.onPopoverPinChanged = { [weak self] pinned in
+            self?.applyPopoverPin(pinned)
+        }
+        monitor.onHotKeyPresetChanged = { [weak self] preset in
+            self?.registerGlobalHotKey(preset)
+        }
 
+        registerGlobalHotKey(monitor.hotKeyPreset)
         monitor.start()
         syncAIReadout()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        hotKeyManager.unregister()
+        PulseConfigStore.shared.flushNow()
         if let obs = distributedObserver {
             DistributedNotificationCenter.default().removeObserver(obs)
         }
@@ -399,6 +409,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .system: popover?.appearance = nil
         case .light: popover?.appearance = NSAppearance(named: .aqua)
         case .dark: popover?.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+
+    private func applyPopoverPin(_ pinned: Bool) {
+        popover?.behavior = pinned ? .applicationDefined : .transient
+    }
+
+    private func registerGlobalHotKey(_ preset: GlobalHotKeyPreset) {
+        hotKeyManager.register(preset: preset) { [weak self] in
+            self?.togglePopover()
         }
     }
 
@@ -624,6 +644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let pop = popover, pop.isShown {
             closePopover()
         } else if let button = statusItem.button {
+            syncExternalConfigIfChanged()
             idleTeardownWorkItem?.cancel()
             idleTeardownWorkItem = nil
             let pop: NSPopover
@@ -631,7 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 pop = existing
             } else {
                 let created = NSPopover()
-                created.behavior = .transient
+                created.behavior = monitor.isPopoverPinned ? .applicationDefined : .transient
                 created.animates = false
                 created.delegate = self
                 popover = created
@@ -643,6 +664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 pop.contentViewController = hc
             }
             applyPopoverAppearance(monitor.appearanceMode)
+            applyPopoverPin(monitor.isPopoverPinned)
             monitor.setPopoverOpen(true)
             aiEngine.setDashboardVisible(true)
             aiEngine.refresh()
@@ -657,6 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         FloatingTooltip.shared.hide()
+        monitor.isPopoverPinned = false
         monitor.setPopoverOpen(false)
         aiEngine.setDashboardVisible(false)
 
@@ -727,6 +750,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         activityItem.target = self
         menu.addItem(activityItem)
 
+        let configItem = NSMenuItem(title: "打开配置文件…", action: #selector(openConfigFileAction), keyEquivalent: "")
+        configItem.target = self
+        menu.addItem(configItem)
+
         let quitItem = NSMenuItem(title: "退出 Pulse", action: #selector(quitAction), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -734,6 +761,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
+    }
+
+    private func syncExternalConfigIfChanged() {
+        guard let updated = PulseConfigStore.shared.reloadIfModifiedOnDisk() else { return }
+        monitor.applyExternalConfig(updated)
+        aiEngine.applyExternalConfig(updated)
+        syncAIReadout()
+        renderMenuBar(lastMenuBarReading)
+    }
+
+    @objc private func openConfigFileAction() {
+        PulseConfigStore.shared.openConfigFile()
     }
 
     @objc private func openMenuBarSettingsAction() {

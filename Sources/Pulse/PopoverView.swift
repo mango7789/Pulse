@@ -142,11 +142,13 @@ struct PopoverView: View {
                 uptimeText: snap.uptimeText,
                 activeTab: $monitor.activeTab,
                 aiBadgeColor: aiBadgeColor,
+                isPopoverPinned: monitor.isPopoverPinned,
                 isSettingsExpanded: monitor.isSettingsExpanded,
                 alertsEnabled: monitor.alertsEnabled,
                 appearanceMode: monitor.appearanceMode,
                 effectiveIsDark: t.isDark,
                 theme: t,
+                onTogglePin: { monitor.isPopoverPinned.toggle() },
                 onToggleSettings: { monitor.isSettingsExpanded.toggle() },
                 onToggleAlerts: { monitor.alertsEnabled.toggle() },
                 onCycleAppearance: { cycleAppearanceMode() },
@@ -284,11 +286,13 @@ private struct HeaderBarSection: View {
     let uptimeText: String
     @Binding var activeTab: Int
     let aiBadgeColor: Color?
+    let isPopoverPinned: Bool
     let isSettingsExpanded: Bool
     let alertsEnabled: Bool
     let appearanceMode: AppearanceMode
     let effectiveIsDark: Bool
     let theme: PulsePalette
+    let onTogglePin: () -> Void
     let onToggleSettings: () -> Void
     let onToggleAlerts: () -> Void
     let onCycleAppearance: () -> Void
@@ -357,6 +361,15 @@ private struct HeaderBarSection: View {
             .background(theme.surface2, in: Capsule())
 
             Spacer(minLength: 4)
+
+            HeaderIconButton(
+                id: "hdr.pin",
+                systemName: isPopoverPinned ? "pin.fill" : "pin",
+                tooltip: isPopoverPinned ? "取消钉住" : "钉住面板",
+                activeTint: isPopoverPinned ? theme.sky : nil,
+                theme: theme,
+                action: onTogglePin
+            )
 
             HeaderIconButton(
                 id: "hdr.settings",
@@ -2049,9 +2062,6 @@ private struct ProcessRankListView: View {
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(theme.text3)
                 Spacer()
-                Text("点击复制 PID")
-                    .font(.system(size: 9))
-                    .foregroundStyle(theme.text3.opacity(0.8))
             }
             .frame(height: 13)
 
@@ -2208,6 +2218,7 @@ private struct MenuBarSettingsStrip: View {
             hardwareRow
             aiReadoutRow
             samplingRow
+            hotKeyRow
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -2367,6 +2378,39 @@ private struct MenuBarSettingsStrip: View {
                 .background(launchAtLogin ? theme.emerald.opacity(0.14) : theme.surface2, in: Capsule())
             }
             .buttonStyle(PulsePressButtonStyle())
+        }
+    }
+
+    private var hotKeyRow: some View {
+        HStack(spacing: 5) {
+            Text("快捷键")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(theme.text2)
+                .frame(width: 36, alignment: .leading)
+
+            HStack(spacing: 2) {
+                ForEach(GlobalHotKeyPreset.allCases) { preset in
+                    PulseSegmentButton(
+                        title: preset.label,
+                        isActive: monitor.hotKeyPreset == preset,
+                        accent: theme.sky,
+                        theme: theme,
+                        horizontalPadding: 7,
+                        verticalPadding: 2.5,
+                        fontSize: 9.5
+                    ) {
+                        monitor.hotKeyPreset = preset
+                    }
+                }
+            }
+            .padding(2)
+            .background(theme.surface2, in: Capsule())
+
+            Spacer(minLength: 4)
+
+            Text("全局呼出/收起")
+                .font(.system(size: 9))
+                .foregroundStyle(theme.text3)
         }
     }
 }

@@ -30,7 +30,7 @@ struct RemoteResult: Sendable {
 @MainActor
 final class RemoteSyncManager: ObservableObject {
     private static let defaultHosts: [String] = []
-    private let defaults: UserDefaults
+    private let defaults: UserDefaults?
     private var custom: [String]
     private var enabled: [String]
     private var loaded = Set<String>()
@@ -46,14 +46,58 @@ final class RemoteSyncManager: ObservableObject {
     var onUpdate: (() -> Void)?
 
     init(defaults: UserDefaults? = nil) {
-        let resolvedDefaults = defaults ?? .standard
-        self.defaults = resolvedDefaults
-        let saved = resolvedDefaults.object(forKey: "remoteHosts") == nil
-            ? Self.defaultHosts : resolvedDefaults.stringArray(forKey: "remoteHosts") ?? []
-        enabled = Self.unique(saved)
-        custom = Self.unique(resolvedDefaults.stringArray(forKey: "customRemoteHosts") ?? [])
-        let candidates = Self.unique(Self.defaultHosts + enabled + custom)
-        statuses = candidates.map { RemoteHostStatus(host: $0, enabled: saved.contains($0)) }
+        self.defaults = defaults
+        let saved: [String]
+        let savedCustom: [String]
+        if let defaults {
+            saved = defaults.object(forKey: "remoteHosts") == nil
+                ? Self.defaultHosts : defaults.stringArray(forKey: "remoteHosts") ?? []
+            savedCustom = defaults.stringArray(forKey: "customRemoteHosts") ?? []
+        } else {
+            let cfg = PulseConfigStore.shared.config.remotes
+            saved = cfg.enabledHosts
+            savedCustom = cfg.customHosts
+        }
+        let initialEnabled = Self.unique(saved)
+        let initialCustom = Self.unique(savedCustom)
+        enabled = initialEnabled
+        custom = initialCustom
+        let candidates = Self.unique(Self.defaultHosts + initialEnabled + initialCustom)
+        statuses = candidates.map { RemoteHostStatus(host: $0, enabled: initialEnabled.contains($0)) }
+    }
+
+    func applyExternalConfig(_ cfg: PulseConfig) {
+        guard defaults == nil else { return }
+        let nextCustom = Self.unique(cfg.remotes.customHosts)
+        let nextEnabled = Self.unique(cfg.remotes.enabledHosts)
+        guard nextCustom != custom || nextEnabled != enabled else { return }
+
+        custom = nextCustom
+        let enabledSet = Set(nextEnabled)
+        for host in Self.unique(nextEnabled + nextCustom) where !statuses.contains(where: { $0.host == host }) {
+            statuses.append(RemoteHostStatus(host: host, enabled: false))
+        }
+        enabled = nextEnabled
+        for i in statuses.indices {
+            let host = statuses[i].host
+            let shouldEnable = enabledSet.contains(host)
+            if statuses[i].enabled != shouldEnable {
+                statuses[i].enabled = shouldEnable
+                generations[host, default: 0] += 1
+                if !shouldEnable {
+                    pending.removeAll { $0 == host }
+                    retries.removeValue(forKey: host)
+                    snapshots.removeValue(forKey: host)
+                    etags.removeValue(forKey: host)
+                    loaded.remove(host)
+                }
+            }
+        }
+        updateTimer()
+        onUpdate?()
+        if started && !enabled.isEmpty {
+            enqueue(enabled)
+        }
     }
 
     var enabledHosts: [String] { enabled }
@@ -145,7 +189,12 @@ final class RemoteSyncManager: ObservableObject {
         guard Self.validHost(host) else { return }
         if !custom.contains(host) {
             custom.append(host)
-            defaults.set(custom, forKey: "customRemoteHosts")
+            if let defaults {
+                defaults.set(custom, forKey: "customRemoteHosts")
+            } else {
+                let snapshot = custom
+                PulseConfigStore.shared.update { $0.remotes.customHosts = snapshot }
+            }
         }
         if !statuses.contains(where: { $0.host == host }) {
             statuses.append(RemoteHostStatus(host: host, enabled: false))
@@ -158,7 +207,12 @@ final class RemoteSyncManager: ObservableObject {
         generations[host, default: 0] += 1
         statuses[index].enabled = flag
         if flag { enabled.append(host) } else { enabled.removeAll { $0 == host } }
-        defaults.set(enabled, forKey: "remoteHosts")
+        if let defaults {
+            defaults.set(enabled, forKey: "remoteHosts")
+        } else {
+            let snapshot = enabled
+            PulseConfigStore.shared.update { $0.remotes.enabledHosts = snapshot }
+        }
         updateTimer()
         onUpdate?()
         if flag { enqueue([host]) }

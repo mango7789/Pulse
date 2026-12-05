@@ -5,28 +5,19 @@ import Foundation
 
 @MainActor
 final class MonitorEngine: ObservableObject {
-    @Published var timeRange: TimeRangeFilter = {
-        if let raw = UserDefaults.standard.string(forKey: "Pulse.aiTimeRange"),
-           let val = TimeRangeFilter(rawValue: raw) {
-            return val
-        }
-        return .today
-    }() {
+    private var isApplyingExternalConfig = false
+
+    @Published var timeRange: TimeRangeFilter = PulseConfig.decodeTimeRange(PulseConfigStore.shared.config.ai.defaultTimeRange) {
         didSet {
-            UserDefaults.standard.set(timeRange.rawValue, forKey: "Pulse.aiTimeRange")
+            guard !isApplyingExternalConfig else { return }
+            PulseConfigStore.shared.update { $0.ai.defaultTimeRange = PulseConfig.encodeTimeRange(timeRange) }
         }
     }
 
-    @Published var providerFilter: ProviderFilter = {
-        if let raw = UserDefaults.standard.string(forKey: "Pulse.aiProviderFilter"),
-           let val = ProviderFilter(rawValue: raw),
-           val != .claude {
-            return val
-        }
-        return .all
-    }() {
+    @Published var providerFilter: ProviderFilter = PulseConfig.decodeProvider(PulseConfigStore.shared.config.ai.defaultProvider) {
         didSet {
-            UserDefaults.standard.set(providerFilter.rawValue, forKey: "Pulse.aiProviderFilter")
+            guard !isApplyingExternalConfig else { return }
+            PulseConfigStore.shared.update { $0.ai.defaultProvider = PulseConfig.encodeProvider(providerFilter) }
         }
     }
 
@@ -37,35 +28,51 @@ final class MonitorEngine: ObservableObject {
     @Published var isRefreshing: Bool = false
 
     @Published var menuBarDisplayMode: MenuBarDisplayMode = {
-        if let raw = UserDefaults.standard.string(forKey: "menuBarDisplayMode"),
-           let mode = MenuBarDisplayMode(rawValue: raw),
+        if let mode = MenuBarDisplayMode(rawValue: PulseConfigStore.shared.config.menuBar.aiDisplayMode),
            mode == .cost || mode == .tokens {
             return mode
         }
         return .cost
     }() {
         didSet {
-            UserDefaults.standard.set(menuBarDisplayMode.rawValue, forKey: "menuBarDisplayMode")
+            guard !isApplyingExternalConfig else { return }
+            PulseConfigStore.shared.update { $0.menuBar.aiDisplayMode = menuBarDisplayMode.rawValue }
         }
     }
 
     @Published var menuBarCostRange: MenuBarCostRange = {
-        if let raw = UserDefaults.standard.string(forKey: "menuBarCostRange"),
-           let range = MenuBarCostRange(rawValue: raw) {
-            return range
-        }
-        return .sevenDays
+        MenuBarCostRange(rawValue: PulseConfigStore.shared.config.menuBar.aiCostRange) ?? .sevenDays
     }() {
         didSet {
-            UserDefaults.standard.set(menuBarCostRange.rawValue, forKey: "menuBarCostRange")
+            guard !isApplyingExternalConfig else { return }
+            PulseConfigStore.shared.update { $0.menuBar.aiCostRange = menuBarCostRange.rawValue }
         }
     }
 
-    @Published var customProjectNames: [String: String] =
-        (UserDefaults.standard.dictionary(forKey: "customProjectNames") as? [String: String]) ?? [:] {
+    @Published var customProjectNames: [String: String] = PulseConfigStore.shared.config.ai.customProjectNames {
         didSet {
-            UserDefaults.standard.set(customProjectNames, forKey: "customProjectNames")
+            guard !isApplyingExternalConfig else { return }
+            PulseConfigStore.shared.update { $0.ai.customProjectNames = customProjectNames }
         }
+    }
+
+    func applyExternalConfig(_ cfg: PulseConfig) {
+        isApplyingExternalConfig = true
+        defer { isApplyingExternalConfig = false }
+
+        let nextRange = PulseConfig.decodeTimeRange(cfg.ai.defaultTimeRange)
+        if timeRange != nextRange { timeRange = nextRange }
+        let nextProvider = PulseConfig.decodeProvider(cfg.ai.defaultProvider)
+        if providerFilter != nextProvider { providerFilter = nextProvider }
+        if let nextMode = MenuBarDisplayMode(rawValue: cfg.menuBar.aiDisplayMode),
+           nextMode == .cost || nextMode == .tokens,
+           menuBarDisplayMode != nextMode {
+            menuBarDisplayMode = nextMode
+        }
+        let nextCostRange = MenuBarCostRange(rawValue: cfg.menuBar.aiCostRange) ?? .sevenDays
+        if menuBarCostRange != nextCostRange { menuBarCostRange = nextCostRange }
+        if customProjectNames != cfg.ai.customProjectNames { customProjectNames = cfg.ai.customProjectNames }
+        remotes.applyExternalConfig(cfg)
     }
 
     func setCustomProjectName(_ name: String, forPath path: String) {
