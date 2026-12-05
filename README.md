@@ -12,6 +12,12 @@
   <a href="https://github.com/mango7789/Pulse/releases/latest">下载最新 Universal 安装包（DMG / ZIP）</a>
 </p>
 
+<p align="center">
+  <img src="assets/preview-system.jpg" width="47%" alt="Pulse 系统监控面板" />
+  &nbsp;&nbsp;
+  <img src="assets/preview-model.jpg" width="47%" alt="Pulse 模型用量面板" />
+</p>
+
 ## 核心特性
 
 - **极致轻量低耗**：纯原生 Swift 6 构建，无 WebKit 与第三方依赖，常驻内存仅约 `15 ~ 18 MB`；弹窗关闭 3 秒后自动销毁视图树并归还堆内存，停留在非系统页签时自动关闭冗余硬件采样。
