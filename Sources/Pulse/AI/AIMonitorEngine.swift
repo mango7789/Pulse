@@ -164,7 +164,22 @@ final class MonitorEngine: ObservableObject {
         guard isDashboardVisible != visible else { return }
         isDashboardVisible = visible
         schedulePollTimer()
-        if visible && recordsDirty {
+        if visible && (recordsDirty || allRecords.isEmpty) {
+            let snapshots = LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots
+            if !snapshots.isEmpty {
+                let immediate = autoreleasepool {
+                    snapshots
+                        .flatMap(\.batches)
+                        .flatMap(\.records)
+                        .filter { $0.provider != .claude }
+                        .sorted { $0.timestamp > $1.timestamp }
+                }
+                if !immediate.isEmpty {
+                    allRecords = immediate
+                    recordsDirty = false
+                    lastUpdated = Date()
+                }
+            }
             mergeSnapshots()
         }
     }
@@ -209,9 +224,6 @@ final class MonitorEngine: ObservableObject {
             codexQuota = localSnapshots[.codex]?.codexQuota
             mergeSnapshots()
             isRefreshing = false
-            if !isDashboardVisible {
-                malloc_zone_pressure_relief(nil, 0)
-            }
             if !refreshPending.isEmpty {
                 let pending = refreshPending
                 refreshPending.removeAll()

@@ -229,17 +229,26 @@ final class AntigravityCollector: @unchecked Sendable {
             var rawRows: [(id: String, status: String, lastModified: Date, workspaceRaw: String, projectId: String)] = []
             var hasWorkspace = false
             var hasProjectId = false
+            var hasInlineParent = false
             var hasParentsTable = false
             reader.query("SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_parents'") { _ in
                 hasParentsTable = true
             }
             var parentByChild: [String: String] = [:]
             if hasParentsTable {
-                reader.query("SELECT child_conversation_id, parent_conversation_id FROM conversation_parents") { stmt in
-                    let child = SQLiteReader.string(stmt, col: 0)
-                    let parent = SQLiteReader.string(stmt, col: 1)
-                    if !child.isEmpty && !parent.isEmpty {
-                        parentByChild[child] = parent
+                var parentCols = Set<String>()
+                reader.query("PRAGMA table_info(conversation_parents)") { stmt in
+                    parentCols.insert(SQLiteReader.string(stmt, col: 1))
+                }
+                let childCol = parentCols.contains("conversation_id") ? "conversation_id" : (parentCols.contains("child_conversation_id") ? "child_conversation_id" : "")
+                let parentCol = parentCols.contains("parent_id") ? "parent_id" : (parentCols.contains("parent_conversation_id") ? "parent_conversation_id" : "")
+                if !childCol.isEmpty && !parentCol.isEmpty {
+                    reader.query("SELECT \(childCol), \(parentCol) FROM conversation_parents") { stmt in
+                        let child = SQLiteReader.string(stmt, col: 0)
+                        let parent = SQLiteReader.string(stmt, col: 1)
+                        if !child.isEmpty && !parent.isEmpty {
+                            parentByChild[child] = parent
+                        }
                     }
                 }
             }
@@ -247,16 +256,22 @@ final class AntigravityCollector: @unchecked Sendable {
                 let colName = SQLiteReader.string(stmt, col: 1)
                 if colName == "workspace_uris" { hasWorkspace = true }
                 if colName == "project_id" { hasProjectId = true }
+                if colName == "parent_conversation_id" { hasInlineParent = true }
             }
             let workspaceColumn = hasWorkspace ? "workspace_uris" : "''"
             let projectIdColumn = hasProjectId ? "project_id" : "''"
-            let sql = "SELECT conversation_id, status, last_modified_time, \(workspaceColumn), \(projectIdColumn) FROM conversation_summaries"
+            let parentColumn = hasInlineParent ? "parent_conversation_id" : "''"
+            let sql = "SELECT conversation_id, status, last_modified_time, \(workspaceColumn), \(projectIdColumn), \(parentColumn) FROM conversation_summaries"
             reader.query(sql) { stmt in
                 let id = SQLiteReader.string(stmt, col: 0)
                 let status = SQLiteReader.string(stmt, col: 1)
                 let modStr = SQLiteReader.string(stmt, col: 2)
                 let wsRaw = SQLiteReader.string(stmt, col: 3)
                 let pid = SQLiteReader.string(stmt, col: 4)
+                let inlineParent = SQLiteReader.string(stmt, col: 5)
+                if !id.isEmpty && !inlineParent.isEmpty && parentByChild[id] == nil {
+                    parentByChild[id] = inlineParent
+                }
                 if !id.isEmpty, let date = AIFormatters.parseISO8601(modStr), date.timeIntervalSince1970 > 1_000_000_000 {
                     rawRows.append((id, status, date, wsRaw, pid))
                 }

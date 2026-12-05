@@ -347,15 +347,18 @@ enum Pricing {
         let name = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let modelID = name.split(separator: "/").last.map(String.init) ?? name
         if modelID.hasPrefix("gemini") {
-            if modelID.contains("flash") {
+            if modelID.contains("flash") || modelID.contains("lite") || modelID.contains("-low") {
                 return Rates(input: 300, cached: 75, output: 2500)
+            }
+            if modelID.contains("tiered-high") || modelID.contains("ultra") {
+                return Rates(input: 2500, cached: 625, output: 15000)
             }
             return Rates(input: 1250, cached: 310, output: 10000)
         }
-        if modelID.contains("mini") || modelID.contains("luna") || modelID.contains("auto-review") {
+        if modelID.contains("mini") || modelID.contains("nano") || modelID.contains("luna") || modelID.contains("auto-review") {
             return Rates(input: 500, cached: 125, output: 4000)
         }
-        if ["gpt-5.5", "gpt-5.6", "gpt-6", "gpt-reserve", "astra", "sol", "terra"].contains(where: { modelID.hasPrefix($0) }) {
+        if ["gpt", "o1", "o3", "o4", "codex", "astra", "sol", "terra"].contains(where: { modelID.hasPrefix($0) }) {
             return Rates(input: 2500, cached: 625, output: 15000)
         }
         if ["claude-opus", "opus"].contains(where: { modelID.hasPrefix($0) }) {
@@ -452,7 +455,11 @@ enum AIFormatters {
 
     static func compactUSD(_ value: Double) -> String {
         let v = max(0, value.isFinite ? value : 0)
-        if v >= 1_000_000_000_000 {
+        if v == 0 {
+            return "$0.00"
+        } else if v < 0.01 {
+            return "<$0.01"
+        } else if v >= 1_000_000_000_000 {
             return String(format: "$%.2fT", v / 1_000_000_000_000.0)
         } else if v >= 1_000_000_000 {
             return String(format: "$%.2fB", v / 1_000_000_000.0)
@@ -463,6 +470,31 @@ enum AIFormatters {
         } else {
             return String(format: "$%.2f", v)
         }
+    }
+
+    /// Width-bounded USD string (`<= 6` chars) for compact model/project table columns so names never truncate.
+    static func shortUSD(_ value: Double) -> String {
+        let v = max(0, value.isFinite ? value : 0)
+        if v == 0 { return "$0.00" }
+        if v < 0.01 { return "<$0.01" }
+        if v >= 1_000 { return compactUSD(v) }
+        if v >= 100 { return String(format: "$%.0f", v) }
+        if v >= 10 { return String(format: "$%.1f", v) }
+        return String(format: "$%.2f", v)
+    }
+
+    /// Width-bounded token string (`<= 5` chars) for compact project rows while preserving full precision in tooltips.
+    static func shortTokens(_ value: Int) -> String {
+        let v = max(0, value)
+        if v >= 100_000_000_000 { return String(format: "%.0fB", Double(v) / 1_000_000_000.0) }
+        if v >= 10_000_000_000 { return String(format: "%.1fB", Double(v) / 1_000_000_000.0) }
+        if v >= 1_000_000_000 { return String(format: "%.2fB", Double(v) / 1_000_000_000.0) }
+        if v >= 100_000_000 { return String(format: "%.0fM", Double(v) / 1_000_000.0) }
+        if v >= 10_000_000 { return String(format: "%.1fM", Double(v) / 1_000_000.0) }
+        if v >= 1_000_000 { return String(format: "%.2fM", Double(v) / 1_000_000.0) }
+        if v >= 100_000 { return String(format: "%.0fK", Double(v) / 1_000.0) }
+        if v >= 1_000 { return String(format: "%.1fK", Double(v) / 1_000.0) }
+        return "\(v)"
     }
 
     static func compactTokens(_ value: Int) -> String {

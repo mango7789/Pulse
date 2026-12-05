@@ -19,31 +19,50 @@ struct TooltipDetailLine {
     }
 }
 
-/// Lightweight pure-AppKit borderless tooltip panel, unclipped by `NSPopover` bounds and costing ~0% SwiftUI layout overhead.
+/// Pure CoreGraphics/AppKit single-line-per-row tooltip canvas.
+/// Uses direct `NSAttributedString.draw(at:)` instead of `NSTextFieldCell` so lines can NEVER soft-wrap or clip.
+private final class TooltipCanvasView: NSView {
+    override var isFlipped: Bool { true }
+
+    var fillColor: NSColor = .white
+    var strokeColor: NSColor = .separatorColor
+    var preparedLines: [(attr: NSAttributedString, origin: NSPoint)] = []
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        let outer = bounds
+        guard outer.width > 2, outer.height > 2 else { return }
+
+        let fillPath = CGPath(roundedRect: outer, cornerWidth: 7.5, cornerHeight: 7.5, transform: nil)
+        cg.setFillColor(fillColor.cgColor)
+        cg.addPath(fillPath)
+        cg.fillPath()
+
+        let strokeRect = outer.insetBy(dx: 0.5, dy: 0.5)
+        let strokePath = CGPath(roundedRect: strokeRect, cornerWidth: 7.0, cornerHeight: 7.0, transform: nil)
+        cg.setStrokeColor(strokeColor.cgColor)
+        cg.setLineWidth(1.0)
+        cg.addPath(strokePath)
+        cg.strokePath()
+
+        for item in preparedLines {
+            item.attr.draw(at: item.origin)
+        }
+    }
+}
+
+/// Lightweight pure-AppKit borderless tooltip panel, unclipped by `NSPopover` bounds and guaranteed zero line-wrap.
 @MainActor
 final class FloatingTooltip {
     static let shared = FloatingTooltip()
 
     private let panel: NSPanel
-    private let bgView: NSView
-    private let label: NSTextField
+    private let canvasView: TooltipCanvasView
     private var currentOwnerID: String?
     private var lastSignature: String = ""
 
     private init() {
-        let lbl = NSTextField(labelWithString: "")
-        lbl.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
-        lbl.maximumNumberOfLines = 0
-        lbl.lineBreakMode = .byWordWrapping
-        lbl.alignment = .left
-        lbl.allowsEditingTextAttributes = true
-        lbl.isSelectable = false
-
-        let bg = NSView(frame: .zero)
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = 7.5
-        bg.layer?.borderWidth = 1.0
-        bg.addSubview(lbl)
+        let cv = TooltipCanvasView(frame: .zero)
 
         let p = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 100, height: 24),
@@ -58,11 +77,10 @@ final class FloatingTooltip {
         p.hidesOnDeactivate = false
         p.level = .popUpMenu + 2
         p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
-        p.contentView = bg
+        p.contentView = cv
 
         self.panel = p
-        self.bgView = bg
-        self.label = lbl
+        self.canvasView = cv
     }
 
     func show(
@@ -71,46 +89,16 @@ final class FloatingTooltip {
         isDark: Bool,
         placement: TooltipPlacement = .cursorTopRight
     ) {
-        let sig = "plain|\(isDark)|\(text)"
-        let winW: CGFloat
-        let winH: CGFloat
+        let parts = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .newlines) }
+            .filter { !$0.isEmpty }
 
-        if panel.isVisible && currentOwnerID == ownerID && lastSignature == sig {
-            winW = panel.frame.width
-            winH = panel.frame.height
-        } else {
-            currentOwnerID = ownerID
-            lastSignature = sig
-            applyPanelChrome(isDark: isDark)
-
-            let primaryColor = primaryTextColor(isDark: isDark)
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 10.6, weight: .medium)
-            let attr = NSAttributedString(
-                string: text,
-                attributes: [
-                    .font: font,
-                    .foregroundColor: primaryColor
-                ]
-            )
-            label.attributedStringValue = attr
-            let measured = attr.boundingRect(
-                with: NSSize(width: 360, height: 400),
-                options: [.usesLineFragmentOrigin, .usesFontLeading]
-            ).size
-
-            let padX: CGFloat = 9.0
-            let padY: CGFloat = 5.0
-            let textW = ceil(measured.width)
-            let textH = ceil(measured.height)
-            winW = textW + padX * 2
-            winH = textH + padY * 2
-
-            bgView.frame = NSRect(x: 0, y: 0, width: winW, height: winH)
-            label.frame = NSRect(x: padX, y: padY, width: textW, height: textH)
-            panel.setContentSize(NSSize(width: winW, height: winH))
+        let lines = parts.enumerated().map { idx, str in
+            TooltipDetailLine(str, bold: parts.count > 1 && idx == 0)
         }
-
-        positionAndOrderFront(winW: winW, winH: winH, placement: placement)
+        showLines(lines, ownerID: ownerID, isDark: isDark, placement: placement)
     }
 
     func showLines(
@@ -123,7 +111,16 @@ final class FloatingTooltip {
             hide(ownerID: ownerID)
             return
         }
-        let sig = "rich|\(isDark)|" + lines.map { "\($0.bold ? 1 : 0):\($0.text)" }.joined(separator: "\n")
+
+        let sanitizedLines: [TooltipDetailLine] = lines.map { line in
+            let singleLine = line.text
+                .replacingOccurrences(of: "\r\n", with: " · ")
+                .replacingOccurrences(of: "\n", with: " · ")
+                .replacingOccurrences(of: "\r", with: " · ")
+            return TooltipDetailLine(singleLine, color: line.color, bold: line.bold)
+        }
+
+        let sig = "v2|\(isDark)|" + sanitizedLines.map { "\($0.bold ? 1 : 0):\($0.text)" }.joined(separator: "\n")
         let winW: CGFloat
         let winH: CGFloat
 
@@ -136,47 +133,44 @@ final class FloatingTooltip {
             applyPanelChrome(isDark: isDark)
 
             let defaultColor = primaryTextColor(isDark: isDark)
-            let para = NSMutableParagraphStyle()
-            para.lineSpacing = 2.5
-            para.alignment = .left
+            let padX: CGFloat = 10.0
+            let padY: CGFloat = 6.5
+            let lineGap: CGFloat = 3.0
 
-            let full = NSMutableAttributedString()
-            for (idx, line) in lines.enumerated() {
+            var maxLineW: CGFloat = 0
+            var curY: CGFloat = padY
+            var prepared: [(attr: NSAttributedString, origin: NSPoint)] = []
+            prepared.reserveCapacity(sanitizedLines.count)
+
+            for (idx, line) in sanitizedLines.enumerated() {
                 if idx > 0 {
-                    full.append(NSAttributedString(string: "\n"))
+                    curY += lineGap
                 }
+                let fontSize: CGFloat = (sanitizedLines.count > 1 && idx == 0) ? 10.6 : 10.3
                 let font = NSFont.monospacedDigitSystemFont(
-                    ofSize: idx == 0 ? 10.6 : 10.2,
+                    ofSize: fontSize,
                     weight: line.bold ? .semibold : .medium
                 )
-                full.append(
-                    NSAttributedString(
-                        string: line.text,
-                        attributes: [
-                            .font: font,
-                            .foregroundColor: line.color ?? defaultColor,
-                            .paragraphStyle: para
-                        ]
-                    )
+                let attr = NSAttributedString(
+                    string: line.text,
+                    attributes: [
+                        .font: font,
+                        .foregroundColor: line.color ?? defaultColor
+                    ]
                 )
+                let sz = attr.size()
+                maxLineW = max(maxLineW, ceil(sz.width))
+                prepared.append((attr, NSPoint(x: padX, y: round(curY))))
+                curY += ceil(sz.height)
             }
 
-            label.attributedStringValue = full
-            let measured = full.boundingRect(
-                with: NSSize(width: 360, height: 500),
-                options: [.usesLineFragmentOrigin, .usesFontLeading]
-            ).size
+            winW = maxLineW + padX * 2
+            winH = curY + padY
 
-            let padX: CGFloat = 9.5
-            let padY: CGFloat = 6.0
-            let textW = ceil(measured.width) + 2
-            let textH = ceil(measured.height) + 1
-            winW = textW + padX * 2
-            winH = textH + padY * 2
-
-            bgView.frame = NSRect(x: 0, y: 0, width: winW, height: winH)
-            label.frame = NSRect(x: padX, y: padY, width: textW, height: textH)
+            canvasView.preparedLines = prepared
+            canvasView.frame = NSRect(x: 0, y: 0, width: winW, height: winH)
             panel.setContentSize(NSSize(width: winW, height: winH))
+            canvasView.needsDisplay = true
         }
 
         positionAndOrderFront(winW: winW, winH: winH, placement: placement)
@@ -184,11 +178,11 @@ final class FloatingTooltip {
 
     private func applyPanelChrome(isDark: Bool) {
         if isDark {
-            bgView.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.12, blue: 0.20, alpha: 0.97).cgColor
-            bgView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            canvasView.fillColor = NSColor(calibratedRed: 0.08, green: 0.12, blue: 0.20, alpha: 0.97)
+            canvasView.strokeColor = NSColor.white.withAlphaComponent(0.18)
         } else {
-            bgView.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.98).cgColor
-            bgView.layer?.borderColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.15).cgColor
+            canvasView.fillColor = NSColor(calibratedWhite: 1.0, alpha: 0.98)
+            canvasView.strokeColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.15)
         }
     }
 

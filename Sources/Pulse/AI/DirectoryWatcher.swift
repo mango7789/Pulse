@@ -45,7 +45,7 @@ final class DirectoryWatcher {
             MainActor.assumeIsolated {
                 Unmanaged<DirectoryWatcher>.fromOpaque(info).takeUnretainedValue().schedule(changed)
             }
-        }, &context, watched as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.35, UInt32(flags))
+        }, &context, watched as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1.0, UInt32(flags))
         if let stream {
             FSEventStreamSetDispatchQueue(stream, .main)
             FSEventStreamStart(stream)
@@ -63,7 +63,7 @@ final class DirectoryWatcher {
             refresh(sources)
         }
         pending = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
     }
 
     func stop() {
