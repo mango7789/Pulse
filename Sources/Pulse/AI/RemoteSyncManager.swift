@@ -128,10 +128,10 @@ final class RemoteSyncManager: ObservableObject {
             return
         }
         guard timer == nil else { return }
-        timer = .scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        timer = .scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.enqueueDueHosts() }
         }
-        timer?.tolerance = 6
+        timer?.tolerance = 60
     }
 
     func stop() {
@@ -172,6 +172,20 @@ final class RemoteSyncManager: ObservableObject {
     }
 
     func syncNow() { enqueue(enabled) }
+
+    func syncIfStale(minInterval: TimeInterval = 60) {
+        guard started && !enabled.isEmpty else { return }
+        let now = Date()
+        let due = enabled.filter { host in
+            if let retry = retries[host], retry.after > now { return false }
+            if let last = statuses.first(where: { $0.host == host })?.lastSyncAt,
+               now.timeIntervalSince(last) < minInterval {
+                return false
+            }
+            return true
+        }
+        enqueue(due)
+    }
 
     private func enqueueDueHosts() {
         let now = Date()

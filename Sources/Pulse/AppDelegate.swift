@@ -101,7 +101,11 @@ private final class MenuBarMetricSlot {
         if let template = widthTemplate {
             let probe = Self.makeLabel(template, size: 9.4, weight: .medium, alpha: 1.0, monospaced: true)
             let minW = ceil(probe.intrinsicContentSize.width)
-            st.widthAnchor.constraint(greaterThanOrEqualToConstant: minW).isActive = true
+            NSLayoutConstraint.activate([
+                st.widthAnchor.constraint(greaterThanOrEqualToConstant: minW),
+                top.widthAnchor.constraint(equalTo: st.widthAnchor),
+                bot.widthAnchor.constraint(equalTo: st.widthAnchor)
+            ])
         }
 
         self.stack = st

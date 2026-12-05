@@ -610,6 +610,7 @@ struct AIDashboardView: View {
 
     @AppStorage("Pulse.heatmapMetric") private var heatmapMetric: Int = 0        // 0: Tokens, 1: Requests, 2: Cost
     @AppStorage("Pulse.modelMetric") private var modelMetric: Int = 0            // 0: Tokens, 1: Cost
+    @AppStorage("Pulse.projectSortMode") private var projectSortMode: Int = 0    // 0: Tokens, 1: Recent
     @State private var showServersPanel: Bool = false
     @State private var newServerHost: String = ""
     @State private var hoveredCell: (day: Int, slot: Int)? = nil
@@ -1175,29 +1176,39 @@ struct AIDashboardView: View {
     // MARK: - Project Usage (Concrete Values + Active Dates + Daily Hover Tooltip)
 
     private func projectUsageCard(data: AIDashboardComputed) -> some View {
-        aiCard {
-            HStack {
+        let sortedProjects: [AIProjectUsageRow] = projectSortMode == 0
+            ? data.projects
+            : data.projects.sorted {
+                if $0.lastActiveAt == $1.lastActiveAt { return $0.tokens > $1.tokens }
+                return $0.lastActiveAt > $1.lastActiveAt
+            }
+
+        return aiCard {
+            HStack(spacing: 4) {
                 Text("项目用量")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.text)
-                Spacer()
-                Text("共 \(data.projects.count) 个")
-                    .font(.system(size: 9))
+                Text("\(data.projects.count)")
+                    .font(.system(size: 9, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(theme.text3)
+                Spacer()
+                HStack(spacing: 2) {
+                    AISegmentPill(title: "用量", dotColor: nil, isActive: projectSortMode == 0, theme: theme, horizontalPadding: 6.5, verticalPadding: 2, fontSize: 9) { projectSortMode = 0 }
+                    AISegmentPill(title: "最近", dotColor: nil, isActive: projectSortMode == 1, theme: theme, horizontalPadding: 6.5, verticalPadding: 2, fontSize: 9) { projectSortMode = 1 }
+                }
+                .padding(1.5)
+                .background(theme.surface2, in: Capsule())
             }
 
-            if data.projects.isEmpty {
+            if sortedProjects.isEmpty {
                 emptyHint("暂无项目用量记录")
             } else {
-                let sum = Double(max(1, data.totalTokens))
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: 6.2) {
-                        ForEach(data.projects) { proj in
-                            let pct = min(100.0, Double(proj.tokens) * 100.0 / sum)
+                        ForEach(sortedProjects) { proj in
                             ProjectUsageRowView(
                                 proj: proj,
-                                sharePercent: pct,
                                 providerFilter: engine.providerFilter,
                                 theme: theme
                             )
@@ -1313,21 +1324,12 @@ struct AIDashboardView: View {
 
 private struct ProjectUsageRowView: View {
     let proj: AIProjectUsageRow
-    let sharePercent: Double
     let providerFilter: ProviderFilter
     let theme: PulsePalette
-
-    @State private var hoveredDayIndex: Int? = nil
 
     private static let shortDateFmt: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "MM/dd"
-        return f
-    }()
-
-    private static let fullDateTimeFmt: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MM/dd HH:mm"
         return f
     }()
 
@@ -1392,81 +1394,41 @@ private struct ProjectUsageRowView: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
 
-            GeometryReader { geo in
+            Canvas { ctx, size in
                 let n = proj.daily.count
+                guard n > 0, size.width > 4 else { return }
                 let gap: CGFloat = 1.5
-                let cellW = max(1.0, (geo.size.width - gap * CGFloat(max(1, n - 1))) / CGFloat(max(1, n)))
+                let cellW = max(1.0, (size.width - gap * CGFloat(max(1, n - 1))) / CGFloat(max(1, n)))
                 let stepX = cellW + gap
-
-                Canvas { ctx, size in
-                    guard n > 0, size.width > 4 else { return }
-                    let pMax = Double(max(1, proj.daily.map(\.totalTokens).max() ?? 1))
-                    for i in 0..<n {
-                        let x = CGFloat(i) * stepX
-                        let rect = CGRect(x: x, y: 0, width: cellW, height: size.height)
-                        let path = Path(roundedRect: rect, cornerRadius: 1.5, style: .continuous)
-                        let d = proj.daily[i]
-                        let tot = d.totalTokens
-                        if tot > 0 {
-                            let color: Color
-                            switch providerFilter {
-                            case .gpt: color = theme.emerald
-                            case .gemini: color = theme.violet
-                            case .all, .claude:
-                                color = AIProviderBlend.mixColor(
-                                    gpt: Double(d.gptTokens),
-                                    gemini: Double(d.geminiTokens),
-                                    isDark: theme.isDark,
-                                    defaultFilter: .all
-                                )
-                            }
-                            let intensity = max(0.28, min(1.0, pow(Double(tot) / pMax, 0.55)))
-                            ctx.fill(path, with: .color(color.opacity(intensity)))
-                        } else {
-                            ctx.fill(path, with: .color(theme.surface2))
+                let pMax = Double(max(1, proj.daily.map(\.totalTokens).max() ?? 1))
+                for i in 0..<n {
+                    let x = CGFloat(i) * stepX
+                    let rect = CGRect(x: x, y: 0, width: cellW, height: size.height)
+                    let path = Path(roundedRect: rect, cornerRadius: 1.5, style: .continuous)
+                    let d = proj.daily[i]
+                    let tot = d.totalTokens
+                    if tot > 0 {
+                        let color: Color
+                        switch providerFilter {
+                        case .gpt: color = theme.emerald
+                        case .gemini: color = theme.violet
+                        case .all, .claude:
+                            color = AIProviderBlend.mixColor(
+                                gpt: Double(d.gptTokens),
+                                gemini: Double(d.geminiTokens),
+                                isDark: theme.isDark,
+                                defaultFilter: .all
+                            )
                         }
-                        if hoveredDayIndex == i {
-                            ctx.stroke(path, with: .color(theme.text), lineWidth: 0.9)
-                        }
-                    }
-                }
-                .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let loc):
-                        let idx = Int(loc.x / stepX)
-                        if idx >= 0 && idx < n {
-                            if hoveredDayIndex != idx { hoveredDayIndex = idx }
-                            showProjectDayTooltip(day: proj.daily[idx])
-                        } else {
-                            hoveredDayIndex = nil
-                            FloatingTooltip.shared.hide(ownerID: "ai.proj.day.\(proj.id)")
-                        }
-                    case .ended:
-                        hoveredDayIndex = nil
-                        FloatingTooltip.shared.hide(ownerID: "ai.proj.day.\(proj.id)")
+                        let intensity = max(0.28, min(1.0, pow(Double(tot) / pMax, 0.55)))
+                        ctx.fill(path, with: .color(color.opacity(intensity)))
+                    } else {
+                        ctx.fill(path, with: .color(theme.surface2))
                     }
                 }
             }
             .frame(height: 5.5)
         }
-    }
-
-    private func showProjectDayTooltip(day: ProjectDayBucket) {
-        guard day.totalTokens > 0 else {
-            FloatingTooltip.shared.hide(ownerID: "ai.proj.day.\(proj.id)")
-            return
-        }
-        let gColor = AIProviderBlend.nsEmerald(isDark: theme.isDark)
-        let mColor = AIProviderBlend.nsViolet(isDark: theme.isDark)
-        var lines: [TooltipDetailLine] = [
-            TooltipDetailLine("\(day.dateLabel) · \(AIFormatters.tokens(day.totalTokens)) · \(AIFormatters.compactUSD(day.totalCostUSD)) · \(day.requests) 次", bold: true)
-        ]
-        if day.gptTokens > 0 && day.geminiTokens > 0 {
-            lines.append(TooltipDetailLine("GPT: \(AIFormatters.tokens(day.gptTokens)) (\(AIFormatters.compactUSD(day.gptCostUSD)))", color: gColor))
-            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.tokens(day.geminiTokens)) (\(AIFormatters.compactUSD(day.geminiCostUSD)))", color: mColor))
-        }
-        FloatingTooltip.shared.showLines(lines, ownerID: "ai.proj.day.\(proj.id)", isDark: theme.isDark)
     }
 }
 

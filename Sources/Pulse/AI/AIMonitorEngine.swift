@@ -164,6 +164,9 @@ final class MonitorEngine: ObservableObject {
         guard isDashboardVisible != visible else { return }
         isDashboardVisible = visible
         schedulePollTimer()
+        if visible {
+            remotes.syncIfStale(minInterval: 60)
+        }
         if visible && (recordsDirty || allRecords.isEmpty) {
             let snapshots = LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots
             if !snapshots.isEmpty {
