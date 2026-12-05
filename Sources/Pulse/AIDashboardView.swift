@@ -827,24 +827,11 @@ struct AIDashboardView: View {
 
             BlendedAreaSpark(
                 values: data.trendRequests,
-                labels: data.bucketLabels,
                 providerFilter: engine.providerFilter,
                 fallbackColor: cardAccent,
-                theme: theme,
-                ownerID: "ai.kpi.req",
-                formatValue: { v in "\(AIFormatters.tokens(Int(v.rounded()))) 次" }
+                theme: theme
             )
             .frame(height: 18)
-        }
-        .onContinuousHover { phase in
-            switch phase {
-            case .active(let loc):
-                if loc.y < 68 {
-                    showKPISummaryTooltip(kind: 0, data: data)
-                }
-            case .ended:
-                FloatingTooltip.shared.hide(ownerID: "ai.kpi.req.head")
-            }
         }
     }
 
@@ -891,24 +878,11 @@ struct AIDashboardView: View {
 
             BlendedAreaSpark(
                 values: data.trendTokens,
-                labels: data.bucketLabels,
                 providerFilter: engine.providerFilter,
                 fallbackColor: cardAccent,
-                theme: theme,
-                ownerID: "ai.kpi.tok",
-                formatValue: { v in AIFormatters.tokens(Int(v.rounded())) }
+                theme: theme
             )
             .frame(height: 18)
-        }
-        .onContinuousHover { phase in
-            switch phase {
-            case .active(let loc):
-                if loc.y < 68 {
-                    showKPISummaryTooltip(kind: 1, data: data)
-                }
-            case .ended:
-                FloatingTooltip.shared.hide(ownerID: "ai.kpi.tok.head")
-            }
         }
     }
 
@@ -950,51 +924,12 @@ struct AIDashboardView: View {
 
             BlendedAreaSpark(
                 values: data.trendCosts,
-                labels: data.bucketLabels,
                 providerFilter: engine.providerFilter,
                 fallbackColor: cardAccent,
-                theme: theme,
-                ownerID: "ai.kpi.cost",
-                formatValue: { v in AIFormatters.compactUSD(v) }
+                theme: theme
             )
             .frame(height: 18)
         }
-        .onContinuousHover { phase in
-            switch phase {
-            case .active(let loc):
-                if loc.y < 68 {
-                    showKPISummaryTooltip(kind: 2, data: data)
-                }
-            case .ended:
-                FloatingTooltip.shared.hide(ownerID: "ai.kpi.cost.head")
-            }
-        }
-    }
-
-    private func showKPISummaryTooltip(kind: Int, data: AIDashboardComputed) {
-        let gColor = AIProviderBlend.nsEmerald(isDark: theme.isDark)
-        let mColor = AIProviderBlend.nsViolet(isDark: theme.isDark)
-        let owner: String
-        var lines: [TooltipDetailLine] = []
-
-        switch kind {
-        case 0:
-            owner = "ai.kpi.req.head"
-            lines.append(TooltipDetailLine("请求数 (\(engine.timeRange.rawValue)) · 共 \(AIFormatters.tokens(data.requestCount)) 次", bold: true))
-            lines.append(TooltipDetailLine("GPT: \(AIFormatters.tokens(data.gptRequests)) 次", color: gColor))
-            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.tokens(data.geminiRequests)) 次", color: mColor))
-        case 1:
-            owner = "ai.kpi.tok.head"
-            lines.append(TooltipDetailLine("Token 总量 (\(engine.timeRange.rawValue)) · ↑\(AIFormatters.tokens(data.inputTokens)) ↓\(AIFormatters.tokens(data.outputTokens))", bold: true))
-            lines.append(TooltipDetailLine("GPT: \(AIFormatters.tokens(data.gptInputTokens + data.gptOutputTokens)) (↑\(AIFormatters.tokens(data.gptInputTokens)) · ↓\(AIFormatters.tokens(data.gptOutputTokens)))", color: gColor))
-            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.tokens(data.geminiInputTokens + data.geminiOutputTokens)) (↑\(AIFormatters.tokens(data.geminiInputTokens)) · ↓\(AIFormatters.tokens(data.geminiOutputTokens)))", color: mColor))
-        default:
-            owner = "ai.kpi.cost.head"
-            lines.append(TooltipDetailLine("等效费用 (\(engine.timeRange.rawValue)) · 共 \(AIFormatters.compactUSD(data.estimatedCostUSD))", bold: true))
-            lines.append(TooltipDetailLine("GPT: \(AIFormatters.compactUSD(data.gptCostUSD))", color: gColor))
-            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.compactUSD(data.geminiCostUSD))", color: mColor))
-        }
-        FloatingTooltip.shared.showLines(lines, ownerID: owner, isDark: theme.isDark)
     }
 
     private var trendSpanHint: String {
@@ -1206,21 +1141,11 @@ struct AIDashboardView: View {
                                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                                 )
                                 .contentShape(Rectangle())
-                                .onContinuousHover { phase in
-                                    switch phase {
-                                    case .active:
+                                .onHover { hovering in
+                                    if hovering {
                                         if hoveredModelID != m.id { hoveredModelID = m.id }
-                                        let pColor = m.provider == .gpt
-                                            ? AIProviderBlend.nsEmerald(isDark: theme.isDark)
-                                            : AIProviderBlend.nsViolet(isDark: theme.isDark)
-                                        FloatingTooltip.shared.showLines([
-                                            TooltipDetailLine("\(m.rawModel)", color: pColor, bold: true),
-                                            TooltipDetailLine("Tokens: \(AIFormatters.tokens(m.tokens)) · 费用: \(AIFormatters.compactUSD(m.costUSD))"),
-                                            TooltipDetailLine("请求: \(AIFormatters.tokens(m.requests)) 次 · 占比: \(String(format: "%.1f%%", pct))")
-                                        ], ownerID: "ai.model.\(m.id)", isDark: theme.isDark)
-                                    case .ended:
-                                        if hoveredModelID == m.id { hoveredModelID = nil }
-                                        FloatingTooltip.shared.hide(ownerID: "ai.model.\(m.id)")
+                                    } else if hoveredModelID == m.id {
+                                        hoveredModelID = nil
                                     }
                                 }
                             }
@@ -1230,7 +1155,7 @@ struct AIDashboardView: View {
                     .frame(maxHeight: .infinity)
                     .mask(
                         LinearGradient(
-                            stops: sortedModels.count > 6
+                            stops: sortedModels.count > 8
                                 ? [
                                     .init(color: .black, location: 0.0),
                                     .init(color: .black, location: 0.90),
@@ -1466,15 +1391,6 @@ private struct ProjectUsageRowView: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .contentShape(Rectangle())
-            .onContinuousHover { phase in
-                switch phase {
-                case .active:
-                    showProjectTotalTooltip()
-                case .ended:
-                    FloatingTooltip.shared.hide(ownerID: "ai.proj.head.\(proj.id)")
-                }
-            }
 
             GeometryReader { geo in
                 let n = proj.daily.count
@@ -1536,35 +1452,17 @@ private struct ProjectUsageRowView: View {
         }
     }
 
-    private func showProjectTotalTooltip() {
-        let gColor = AIProviderBlend.nsEmerald(isDark: theme.isDark)
-        let mColor = AIProviderBlend.nsViolet(isDark: theme.isDark)
-        let hostSuffix = (proj.host?.isEmpty == false) ? " (\(proj.host!))" : ""
-        let spanStr = "\(Self.shortDateFmt.string(from: proj.firstActiveAt)) – \(Self.fullDateTimeFmt.string(from: proj.lastActiveAt))"
-        var lines: [TooltipDetailLine] = [
-            TooltipDetailLine("\(proj.name)\(hostSuffix) · 占比 \(String(format: "%.1f%%", sharePercent))", bold: true),
-            TooltipDetailLine("总计: \(AIFormatters.tokens(proj.tokens)) · \(AIFormatters.compactUSD(proj.costUSD)) · \(AIFormatters.tokens(proj.requests)) 次"),
-            TooltipDetailLine("活跃: \(spanStr)")
-        ]
-        if proj.gptTokens > 0 || providerFilter != .gemini {
-            lines.append(TooltipDetailLine("GPT: \(AIFormatters.tokens(proj.gptTokens)) · \(AIFormatters.compactUSD(proj.gptCostUSD))", color: gColor))
-        }
-        if proj.geminiTokens > 0 || providerFilter != .gpt {
-            lines.append(TooltipDetailLine("Gemini: \(AIFormatters.tokens(proj.geminiTokens)) · \(AIFormatters.compactUSD(proj.geminiCostUSD))", color: mColor))
-        }
-        FloatingTooltip.shared.showLines(lines, ownerID: "ai.proj.head.\(proj.id)", isDark: theme.isDark)
-    }
-
     private func showProjectDayTooltip(day: ProjectDayBucket) {
+        guard day.totalTokens > 0 else {
+            FloatingTooltip.shared.hide(ownerID: "ai.proj.day.\(proj.id)")
+            return
+        }
         let gColor = AIProviderBlend.nsEmerald(isDark: theme.isDark)
         let mColor = AIProviderBlend.nsViolet(isDark: theme.isDark)
         var lines: [TooltipDetailLine] = [
-            TooltipDetailLine("\(proj.name) · \(day.dateLabel)", bold: true)
+            TooltipDetailLine("\(day.dateLabel) · \(AIFormatters.tokens(day.totalTokens)) · \(AIFormatters.compactUSD(day.totalCostUSD)) · \(day.requests) 次", bold: true)
         ]
-        if day.totalTokens == 0 {
-            lines.append(TooltipDetailLine("当日无调用记录"))
-        } else {
-            lines.append(TooltipDetailLine("当日: \(AIFormatters.tokens(day.totalTokens)) · \(AIFormatters.compactUSD(day.totalCostUSD)) · \(day.requests) 次"))
+        if day.gptTokens > 0 && day.geminiTokens > 0 {
             lines.append(TooltipDetailLine("GPT: \(AIFormatters.tokens(day.gptTokens)) (\(AIFormatters.compactUSD(day.gptCostUSD)))", color: gColor))
             lines.append(TooltipDetailLine("Gemini: \(AIFormatters.tokens(day.geminiTokens)) (\(AIFormatters.compactUSD(day.geminiCostUSD)))", color: mColor))
         }
@@ -2299,110 +2197,71 @@ private struct DonutChartView: View {
 
 private struct BlendedAreaSpark: View {
     let values: [DualSplitValue]
-    let labels: [String]
     let providerFilter: ProviderFilter
     let fallbackColor: Color
     let theme: PulsePalette
-    let ownerID: String
-    let formatValue: (Double) -> String
-
-    @State private var hoveredIdx: Int? = nil
 
     var body: some View {
-        GeometryReader { geo in
+        Canvas { ctx, size in
             let count = values.count
-            let step = count >= 2 ? geo.size.width / CGFloat(count - 1) : geo.size.width
+            guard count >= 2, size.width > 4, size.height > 4 else { return }
+            let step = size.width / CGFloat(count - 1)
+            let totals = values.map(\.total)
+            let maxV = max(1e-6, totals.max() ?? 1)
+            let hasSignal = (totals.max() ?? 0) > 0
 
-            Canvas { ctx, size in
-                guard count >= 2, size.width > 4, size.height > 4 else { return }
-                let totals = values.map(\.total)
-                let maxV = max(1e-6, totals.max() ?? 1)
-                let hasSignal = (totals.max() ?? 0) > 0
+            var line = Path()
+            var stops: [Gradient.Stop] = []
+            stops.reserveCapacity(count)
 
-                var line = Path()
-                var stops: [Gradient.Stop] = []
-                stops.reserveCapacity(count)
-
-                for i in 0..<count {
-                    let x = CGFloat(i) * step
-                    let v = values[i]
-                    let ratio = hasSignal ? CGFloat(min(1.0, max(0.0, v.total / maxV))) : 0
-                    let y = size.height - 1.5 - (size.height - 3.5) * ratio
-                    if i == 0 {
-                        line.move(to: CGPoint(x: x, y: y))
-                    } else {
-                        line.addLine(to: CGPoint(x: x, y: y))
-                    }
-
-                    let bucketColor: Color
-                    switch providerFilter {
-                    case .gpt: bucketColor = theme.emerald
-                    case .gemini: bucketColor = theme.violet
-                    case .all, .claude:
-                        bucketColor = v.total > 0
-                            ? AIProviderBlend.mixColor(gpt: v.gpt, gemini: v.gemini, isDark: theme.isDark, defaultFilter: .all)
-                            : fallbackColor
-                    }
-                    stops.append(Gradient.Stop(color: bucketColor, location: CGFloat(i) / CGFloat(count - 1)))
+            for i in 0..<count {
+                let x = CGFloat(i) * step
+                let v = values[i]
+                let ratio = hasSignal ? CGFloat(min(1.0, max(0.0, v.total / maxV))) : 0
+                let y = size.height - 1.5 - (size.height - 3.5) * ratio
+                if i == 0 {
+                    line.move(to: CGPoint(x: x, y: y))
+                } else {
+                    line.addLine(to: CGPoint(x: x, y: y))
                 }
 
-                let horizGrad = Gradient(stops: stops)
+                let bucketColor: Color
+                switch providerFilter {
+                case .gpt: bucketColor = theme.emerald
+                case .gemini: bucketColor = theme.violet
+                case .all, .claude:
+                    bucketColor = v.total > 0
+                        ? AIProviderBlend.mixColor(gpt: v.gpt, gemini: v.gemini, isDark: theme.isDark, defaultFilter: .all)
+                        : fallbackColor
+                }
+                stops.append(Gradient.Stop(color: bucketColor, location: CGFloat(i) / CGFloat(count - 1)))
+            }
 
-                if hasSignal {
-                    var area = line
-                    area.addLine(to: CGPoint(x: size.width, y: size.height))
-                    area.addLine(to: CGPoint(x: 0, y: size.height))
-                    area.closeSubpath()
-                    let fillStops = stops.map { Gradient.Stop(color: $0.color.opacity(0.20), location: $0.location) }
-                    ctx.fill(
-                        area,
-                        with: .linearGradient(
-                            Gradient(stops: fillStops),
-                            startPoint: CGPoint(x: 0, y: 0),
-                            endPoint: CGPoint(x: size.width, y: 0)
-                        )
+            let horizGrad = Gradient(stops: stops)
+
+            if hasSignal {
+                var area = line
+                area.addLine(to: CGPoint(x: size.width, y: size.height))
+                area.addLine(to: CGPoint(x: 0, y: size.height))
+                area.closeSubpath()
+                let fillStops = stops.map { Gradient.Stop(color: $0.color.opacity(0.20), location: $0.location) }
+                ctx.fill(
+                    area,
+                    with: .linearGradient(
+                        Gradient(stops: fillStops),
+                        startPoint: CGPoint(x: 0, y: 0),
+                        endPoint: CGPoint(x: size.width, y: 0)
                     )
-                }
-
-                ctx.stroke(
-                    line,
-                    with: hasSignal
-                        ? .linearGradient(horizGrad, startPoint: CGPoint(x: 0, y: 0), endPoint: CGPoint(x: size.width, y: 0))
-                        : .color(fallbackColor.opacity(0.28)),
-                    style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
                 )
+            }
 
-                if let hIdx = hoveredIdx, hIdx >= 0, hIdx < count {
-                    let v = values[hIdx]
-                    let ratio = hasSignal ? CGFloat(min(1.0, max(0.0, v.total / maxV))) : 0
-                    let hx = CGFloat(hIdx) * step
-                    let hy = size.height - 1.5 - (size.height - 3.5) * ratio
-                    let dotColor = AIProviderBlend.mixColor(gpt: v.gpt, gemini: v.gemini, isDark: theme.isDark, defaultFilter: providerFilter)
-                    let dotRect = CGRect(x: hx - 2.4, y: hy - 2.4, width: 4.8, height: 4.8)
-                    ctx.fill(Path(ellipseIn: dotRect), with: .color(dotColor))
-                }
-            }
-            .contentShape(Rectangle())
-            .onContinuousHover { phase in
-                switch phase {
-                case .active(let loc):
-                    guard count >= 2 else { return }
-                    let idx = min(count - 1, max(0, Int((loc.x / max(1, step)).rounded())))
-                    if hoveredIdx != idx { hoveredIdx = idx }
-                    let v = values[idx]
-                    let lbl = idx < labels.count ? labels[idx] : ""
-                    let gColor = AIProviderBlend.nsEmerald(isDark: theme.isDark)
-                    let mColor = AIProviderBlend.nsViolet(isDark: theme.isDark)
-                    FloatingTooltip.shared.showLines([
-                        TooltipDetailLine("\(lbl) · 合计 \(formatValue(v.total))", bold: true),
-                        TooltipDetailLine("GPT: \(formatValue(v.gpt))", color: gColor),
-                        TooltipDetailLine("Gemini: \(formatValue(v.gemini))", color: mColor)
-                    ], ownerID: ownerID, isDark: theme.isDark)
-                case .ended:
-                    hoveredIdx = nil
-                    FloatingTooltip.shared.hide(ownerID: ownerID)
-                }
-            }
+            ctx.stroke(
+                line,
+                with: hasSignal
+                    ? .linearGradient(horizGrad, startPoint: CGPoint(x: 0, y: 0), endPoint: CGPoint(x: size.width, y: 0))
+                    : .color(fallbackColor.opacity(0.28)),
+                style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
+            )
         }
     }
 }

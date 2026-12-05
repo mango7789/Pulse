@@ -510,7 +510,10 @@ final class SystemMonitor: ObservableObject {
         }
         backend.onDetailedSnapshot = { [weak self] detail in
             MainActor.assumeIsolated {
-                self?.dashboard = detail
+                guard let self else { return }
+                var merged = detail
+                merged.keystrokes = KeystrokeMonitor.shared.snapshot()
+                self.dashboard = merged
             }
         }
 
@@ -532,6 +535,9 @@ final class SystemMonitor: ObservableObject {
             workspaceObservers.append(
                 nc.addObserver(forName: name, object: nil, queue: .main) { [backend] _ in
                     backend.setPaused(true)
+                    MainActor.assumeIsolated {
+                        KeystrokeMonitor.shared.flushIfNeeded()
+                    }
                 }
             )
         }
@@ -550,6 +556,7 @@ final class SystemMonitor: ObservableObject {
             )
         }
 
+        KeystrokeMonitor.shared.start()
         backend.start(
             metrics: orderedMenuBarMetrics,
             showSparkline: showMenuBarSparkline,
@@ -564,15 +571,24 @@ final class SystemMonitor: ObservableObject {
             nc.removeObserver(obs)
         }
         workspaceObservers.removeAll()
+        KeystrokeMonitor.shared.stop()
         backend.stop()
     }
 
     func setPopoverOpen(_ open: Bool) {
         isPopoverCurrentlyOpen = open
-        if !open {
+        if open {
+            KeystrokeMonitor.shared.refreshAuthorizationAndAttachIfNeeded()
+            dashboard.keystrokes = KeystrokeMonitor.shared.snapshot()
+        } else {
             activeProcessTabSources.removeAll()
         }
         backend.setPopoverOpen(open && activeTab == 0)
+    }
+
+    func requestInputMonitoringPermission() {
+        KeystrokeMonitor.shared.requestPermissionAndOpenSettings()
+        dashboard.keystrokes = KeystrokeMonitor.shared.snapshot()
     }
 
     // MARK: - Interactive Utility Actions

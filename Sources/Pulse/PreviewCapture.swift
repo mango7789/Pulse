@@ -9,7 +9,7 @@ enum PreviewCaptureRunner {
         var outputDir: URL
         var warmupSeconds: Double = 12.0
         var appearance: AppearanceMode = .light
-        var showSettings: Bool = true
+        var showSettings: Bool = false
         var tab: String = "all"
         var format: String = "jpg"
 
@@ -17,7 +17,7 @@ enum PreviewCaptureRunner {
             var dir = URL(fileURLWithPath: "/tmp/pulse-previews", isDirectory: true)
             var warmup = 12.0
             var appearance: AppearanceMode = .light
-            var showSettings = true
+            var showSettings = false
             var tab = "all"
             var format = "jpg"
 
@@ -46,7 +46,7 @@ enum PreviewCaptureRunner {
                     }
                 case "--settings":
                     if i + 1 < args.count {
-                        showSettings = args[i + 1].lowercased() != "off"
+                        showSettings = args[i + 1].lowercased() == "on"
                         i += 1
                     }
                 case "--tab":

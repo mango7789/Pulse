@@ -293,6 +293,7 @@ struct DashboardSnapshot: Sendable {
     var bluetoothDevices: [BluetoothBatteryDevice] = []
     var uptimeText: String = Formatters.uptime()
     var bootTimeText: String = Formatters.bootTimeText()
+    var keystrokes = KeystrokeSnapshot()
 }
 
 // MARK: - Formatters

@@ -193,6 +193,14 @@ cat > "${CONTENTS}/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+SIGN_IDENTITY="${PULSE_CODESIGN_IDENTITY:-}"
+if [ -z "${SIGN_IDENTITY}" ] && security find-identity -p codesigning 2>/dev/null | grep -q '"Pulse Dev"'; then
+    SIGN_IDENTITY="Pulse Dev"
+fi
+if [ -n "${SIGN_IDENTITY}" ]; then
+    codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
+else
+    codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+fi
 
 echo "Built: ${APP_BUNDLE}"

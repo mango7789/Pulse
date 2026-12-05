@@ -150,102 +150,117 @@ struct PopoverView: View {
                 onToggleSettings: { monitor.isSettingsExpanded.toggle() },
                 onToggleAlerts: { monitor.alertsEnabled.toggle() },
                 onCycleAppearance: { cycleAppearanceMode() },
-                onOpenActivityMonitor: { monitor.openActivityMonitor() },
                 onQuit: { NSApp.terminate(nil) }
             )
 
-            VStack(spacing: 7) {
-                if monitor.isSettingsExpanded {
-                    MenuBarSettingsStrip(monitor: monitor, aiEngine: aiEngine, theme: t)
-                }
-
-                if monitor.activeTab == 0 {
-                    // Row 1: CPU (+GPU + E/P Cores / Top Processes) | Memory (+Top Processes)
-                    HStack(alignment: .top, spacing: 7) {
-                        CPUCardSection(
-                            cpu: snap.cpu,
-                            gpu: snap.gpu,
-                            topProcesses: snap.processes.topCPU,
-                            intervalSeconds: intervalSec,
-                            theme: t,
-                            onOpenActivityMonitor: { monitor.openActivityMonitor() },
-                            onProcessTabChanged: { active in monitor.setProcessTabActive(source: "cpu", active: active) }
-                        )
-                        MemoryCardSection(
-                            memory: snap.memory,
-                            topProcesses: snap.processes.topMemory,
-                            theme: t,
-                            onOpenActivityMonitor: { monitor.openActivityMonitor() },
-                            onProcessTabChanged: { active in monitor.setProcessTabActive(source: "mem", active: active) }
-                        )
-                    }
-                    .frame(height: 196)
-
-                    // Row 2: Disk (+External Volumes Eject) | Interactive Network (+Wi-Fi + Public IP + Ping)
-                    let row2Extra = CGFloat(snap.disk.externalVolumes.count) * 18
-                    HStack(alignment: .top, spacing: 7) {
-                        DiskCardSection(
-                            disk: snap.disk,
-                            theme: t,
-                            onOpenStorage: { monitor.openStorageSettings() },
-                            onEjectVolume: { path in monitor.ejectVolume(path: path) }
-                        )
-                        NetworkCardSection(
-                            network: snap.network,
-                            intervalSeconds: intervalSec,
-                            theme: t,
-                            onOpenNetwork: { monitor.openNetworkSettings() },
-                            onRefreshPublicIP: { monitor.refreshPublicIP() }
-                        )
-                    }
-                    .frame(height: 124 + row2Extra)
-
-                    // Row 3: Thermal & SMC Power | Battery (or Desktop GPU)
-                    let sensorExtra = CGFloat(max(0, snap.thermal.sensors.count - 4)) * 15
-                    let row3Extra = CGFloat(snap.thermal.fans.count) * 16 + sensorExtra
-                    HStack(alignment: .top, spacing: 7) {
-                        ThermalCardSection(
-                            thermal: snap.thermal,
-                            theme: t
-                        )
-                        if snap.battery.isPresent {
-                            BatteryCardSection(
-                                battery: snap.battery,
-                                dcInWatts: snap.thermal.dcInWatts,
-                                smcBatteryCelsius: snap.thermal.batteryCelsius,
-                                theme: t,
-                                onOpenBattery: { monitor.openBatterySettings() }
-                            )
-                        } else {
-                            GPUDetailCardSection(
+            ZStack(alignment: .top) {
+                VStack(spacing: 7) {
+                    if monitor.activeTab == 0 {
+                        // Row 1: CPU (+GPU + E/P Cores / Top Processes) | Memory (+Top Processes)
+                        HStack(alignment: .top, spacing: 7) {
+                            CPUCardSection(
+                                cpu: snap.cpu,
                                 gpu: snap.gpu,
-                                theme: t
+                                topProcesses: snap.processes.topCPU,
+                                intervalSeconds: intervalSec,
+                                theme: t,
+                                onOpenActivityMonitor: { monitor.openActivityMonitor() },
+                                onProcessTabChanged: { active in monitor.setProcessTabActive(source: "cpu", active: active) }
+                            )
+                            MemoryCardSection(
+                                memory: snap.memory,
+                                topProcesses: snap.processes.topMemory,
+                                theme: t,
+                                onOpenActivityMonitor: { monitor.openActivityMonitor() },
+                                onProcessTabChanged: { active in monitor.setProcessTabActive(source: "mem", active: active) }
                             )
                         }
-                    }
-                    .frame(height: 126 + row3Extra)
+                        .frame(height: 196)
 
-                    if !snap.bluetoothDevices.isEmpty {
-                        BluetoothBarSection(
-                            devices: snap.bluetoothDevices,
+                        // Row 2: Disk (+External Volumes Eject) | Interactive Network (+Wi-Fi + Public IP + Ping)
+                        let row2Extra = CGFloat(snap.disk.externalVolumes.count) * 18
+                        HStack(alignment: .top, spacing: 7) {
+                            DiskCardSection(
+                                disk: snap.disk,
+                                theme: t,
+                                onOpenStorage: { monitor.openStorageSettings() },
+                                onEjectVolume: { path in monitor.ejectVolume(path: path) }
+                            )
+                            NetworkCardSection(
+                                network: snap.network,
+                                intervalSeconds: intervalSec,
+                                theme: t,
+                                onOpenNetwork: { monitor.openNetworkSettings() },
+                                onRefreshPublicIP: { monitor.refreshPublicIP() }
+                            )
+                        }
+                        .frame(height: 124 + row2Extra)
+
+                        // Row 3: Thermal & SMC Power | Battery (or Desktop GPU)
+                        let sensorExtra = CGFloat(max(0, snap.thermal.sensors.count - 4)) * 15
+                        let row3Extra = CGFloat(snap.thermal.fans.count) * 16 + sensorExtra
+                        HStack(alignment: .top, spacing: 7) {
+                            ThermalCardSection(
+                                thermal: snap.thermal,
+                                theme: t
+                            )
+                            if snap.battery.isPresent {
+                                BatteryCardSection(
+                                    battery: snap.battery,
+                                    dcInWatts: snap.thermal.dcInWatts,
+                                    smcBatteryCelsius: snap.thermal.batteryCelsius,
+                                    theme: t,
+                                    onOpenBattery: { monitor.openBatterySettings() }
+                                )
+                            } else {
+                                GPUDetailCardSection(
+                                    gpu: snap.gpu,
+                                    theme: t
+                                )
+                            }
+                        }
+                        .frame(height: 126 + row3Extra)
+
+                        if !snap.bluetoothDevices.isEmpty {
+                            BluetoothBarSection(
+                                devices: snap.bluetoothDevices,
+                                theme: t,
+                                onOpenBluetooth: { monitor.openBluetoothSettings() }
+                            )
+                        }
+
+                        SystemFooterBarSection(
+                            uptimeText: snap.uptimeText,
+                            bootTimeText: snap.bootTimeText,
+                            keystrokes: snap.keystrokes,
                             theme: t,
-                            onOpenBluetooth: { monitor.openBluetoothSettings() }
+                            onRequestInputPermission: { monitor.requestInputMonitoringPermission() }
+                        )
+                        .frame(height: 30)
+                    } else {
+                        AIDashboardView(
+                            engine: aiEngine,
+                            theme: t
                         )
                     }
+                }
+                .opacity(monitor.isSettingsExpanded ? 0.18 : 1.0)
+                .allowsHitTesting(!monitor.isSettingsExpanded)
 
-                    UptimeBarSection(
-                        uptimeText: snap.uptimeText,
-                        bootTimeText: snap.bootTimeText,
-                        theme: t
-                    )
-                    .frame(height: 30)
-                } else {
-                    AIDashboardView(
-                        engine: aiEngine,
-                        theme: t
-                    )
+                if monitor.isSettingsExpanded {
+                    Color.black.opacity(0.001)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            monitor.isSettingsExpanded = false
+                        }
+
+                    MenuBarSettingsStrip(monitor: monitor, aiEngine: aiEngine, theme: t)
+                        .shadow(color: Color.black.opacity(t.isDark ? 0.35 : 0.10), radius: 12, x: 0, y: 4)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .topTrailing)))
                 }
             }
+            .animation(.easeOut(duration: 0.14), value: monitor.isSettingsExpanded)
             .padding(9)
         }
         .frame(width: 486)
@@ -277,7 +292,6 @@ private struct HeaderBarSection: View {
     let onToggleSettings: () -> Void
     let onToggleAlerts: () -> Void
     let onCycleAppearance: () -> Void
-    let onOpenActivityMonitor: () -> Void
     let onQuit: () -> Void
 
     private var appearanceIconName: String {
@@ -291,11 +305,11 @@ private struct HeaderBarSection: View {
     private var appearanceHint: String {
         switch appearanceMode {
         case .system:
-            return "外观：跟随系统（当前\(effectiveIsDark ? "深色" : "浅色")）· 点击切换"
+            return "外观：跟随系统（当前\(effectiveIsDark ? "深色" : "浅色")）"
         case .light:
-            return "外观：固定浅色 · 点击切换"
+            return "外观：固定浅色"
         case .dark:
-            return "外观：固定深色 · 点击切换"
+            return "外观：固定深色"
         }
     }
 
@@ -346,7 +360,7 @@ private struct HeaderBarSection: View {
 
             HeaderIconButton(
                 id: "hdr.settings",
-                systemName: "slider.horizontal.3",
+                systemName: isSettingsExpanded ? "chevron.up" : "slider.horizontal.3",
                 tooltip: isSettingsExpanded ? "收起设置" : "菜单栏设置",
                 activeTint: isSettingsExpanded ? theme.sky : nil,
                 theme: theme,
@@ -356,7 +370,7 @@ private struct HeaderBarSection: View {
             HeaderIconButton(
                 id: "hdr.alerts",
                 systemName: alertsEnabled ? "bell.badge.fill" : "bell",
-                tooltip: alertsEnabled ? "高负载/高温告警已开启 · 点击关闭" : "高负载/高温系统告警 · 点击开启",
+                tooltip: alertsEnabled ? "高负载/高温告警已开启" : "高负载/高温告警已关闭",
                 activeTint: alertsEnabled ? theme.amber : nil,
                 theme: theme,
                 action: onToggleAlerts
@@ -369,15 +383,6 @@ private struct HeaderBarSection: View {
                 activeTint: appearanceMode == .system ? nil : theme.sky,
                 theme: theme,
                 action: onCycleAppearance
-            )
-
-            HeaderIconButton(
-                id: "hdr.activity",
-                systemName: "waveform.path.ecg",
-                tooltip: "打开活动监视器",
-                activeTint: nil,
-                theme: theme,
-                action: onOpenActivityMonitor
             )
 
             HeaderIconButton(
@@ -2428,12 +2433,43 @@ private struct BluetoothBarSection: View {
     }
 }
 
-// MARK: - System Uptime & Boot Time Footer Bar
+// MARK: - System Uptime & Daily Keystroke Footer Bar
 
-private struct UptimeBarSection: View {
+private struct SystemFooterBarSection: View {
     let uptimeText: String
     let bootTimeText: String
+    let keystrokes: KeystrokeSnapshot
     let theme: PulsePalette
+    let onRequestInputPermission: () -> Void
+
+    @State private var metricMode: Int = 0 // 0: 今日, 1: 日均, 2: 累计
+    @State private var isKeystrokeHovered: Bool = false
+
+    private static let intFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        return f
+    }()
+
+    private func formatCount(_ value: Int) -> String {
+        Self.intFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    private var metricLabel: String {
+        switch metricMode {
+        case 1: return "日均打字"
+        case 2: return "累计打字"
+        default: return "今日打字"
+        }
+    }
+
+    private var metricValue: Int {
+        switch metricMode {
+        case 1: return keystrokes.dailyAverage
+        case 2: return keystrokes.totalCount
+        default: return keystrokes.todayCount
+        }
+    }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -2441,29 +2477,88 @@ private struct UptimeBarSection: View {
                 Image(systemName: "clock")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(theme.sky)
-                Text("开机时间")
+                Text("已开机")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(theme.text)
-            }
-
-            Text("已运行 \(uptimeText)")
-                .font(.system(size: 10.5, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(theme.text2)
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 4) {
-                Text("上次开机")
+                Text(uptimeText)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.text2)
+                Text("·")
                     .font(.system(size: 10))
                     .foregroundStyle(theme.text3)
                 Text(bootTimeText)
                     .font(.system(size: 10, weight: .medium))
                     .monospacedDigit()
-                    .foregroundStyle(theme.text2)
+                    .foregroundStyle(theme.text3)
             }
             .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if keystrokes.isAuthorized {
+                Button {
+                    metricMode = (metricMode + 1) % 3
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.emerald)
+                        Text(metricLabel)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.text)
+                        Text("\(formatCount(metricValue))")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.emerald)
+
+                        KeystrokeMiniBars(days: keystrokes.recentDays, theme: theme)
+                            .frame(width: 26, height: 12)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        isKeystrokeHovered ? theme.surface2 : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .lineLimit(1)
+                .onHover { hovering in
+                    isKeystrokeHovered = hovering
+                    if hovering {
+                        NSCursor.pointingHand.set()
+                    } else {
+                        NSCursor.arrow.set()
+                    }
+                }
+            } else {
+                HStack(spacing: 5) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.text3)
+                    Text("今日打字")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(theme.text2)
+                    Button(action: onRequestInputPermission) {
+                        Text("授权统计")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.sky)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(theme.sky.opacity(0.13), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        if hovering {
+                            NSCursor.pointingHand.set()
+                        } else {
+                            NSCursor.arrow.set()
+                        }
+                    }
+                }
+                .lineLimit(1)
+            }
         }
         .padding(.horizontal, 11)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2472,5 +2567,41 @@ private struct UptimeBarSection: View {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .stroke(theme.border, lineWidth: 1)
         )
+    }
+}
+
+private struct KeystrokeMiniBars: View {
+    let days: [KeystrokeDayEntry]
+    let theme: PulsePalette
+
+    var body: some View {
+        Canvas { ctx, size in
+            let count = 7
+            let gap: CGFloat = 1.6
+            let barW = (size.width - gap * CGFloat(count - 1)) / CGFloat(count)
+            let values: [Int] = days.count >= count
+                ? Array(days.suffix(count).map(\.count))
+                : Array(repeating: 0, count: max(0, count - days.count)) + days.map(\.count)
+            let maxVal = max(1, values.max() ?? 1)
+
+            for i in 0..<count {
+                let v = values[i]
+                let x = CGFloat(i) * (barW + gap)
+                let h: CGFloat = v > 0
+                    ? max(2.5, (size.height - 1.0) * CGFloat(v) / CGFloat(maxVal))
+                    : 2.0
+                let rect = CGRect(x: x, y: size.height - h, width: barW, height: h)
+                let path = Path(roundedRect: rect, cornerRadius: 1.0)
+                let fill: Color
+                if v == 0 {
+                    fill = theme.borderStrong.opacity(0.45)
+                } else if i == count - 1 {
+                    fill = theme.emerald
+                } else {
+                    fill = theme.emerald.opacity(0.45)
+                }
+                ctx.fill(path, with: .color(fill))
+            }
+        }
     }
 }
