@@ -406,14 +406,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func currentAIBadgeText() -> String {
         switch aiEngine.menuBarDisplayMode {
-        case .iconOnly, .cost:
-            return AIFormatters.compactUSD(aiEngine.menuBarEstimatedCostUSD)
         case .tokens:
             return AIFormatters.compactTokens(aiEngine.menuBarTokens)
-        case .tps:
-            if let live = aiEngine.liveLatestTPS, !aiEngine.activeRunningSessions.isEmpty {
-                return "\(Int(round(live)))t/s"
-            }
+        case .iconOnly, .cost, .tps:
             return AIFormatters.compactUSD(aiEngine.menuBarEstimatedCostUSD)
         }
     }

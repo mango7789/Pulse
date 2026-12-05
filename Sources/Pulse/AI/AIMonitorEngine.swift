@@ -39,7 +39,7 @@ final class MonitorEngine: ObservableObject {
     @Published var menuBarDisplayMode: MenuBarDisplayMode = {
         if let raw = UserDefaults.standard.string(forKey: "menuBarDisplayMode"),
            let mode = MenuBarDisplayMode(rawValue: raw),
-           mode != .iconOnly {
+           mode == .cost || mode == .tokens {
             return mode
         }
         return .cost

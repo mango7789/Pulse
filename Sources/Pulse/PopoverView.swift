@@ -2305,26 +2305,21 @@ private struct MenuBarSettingsStrip: View {
                 PulseSegmentButton(title: "Token", isActive: aiEngine.menuBarDisplayMode == .tokens, accent: theme.sky, theme: theme, horizontalPadding: 7.5, verticalPadding: 2.5, fontSize: 9.5) {
                     aiEngine.menuBarDisplayMode = .tokens
                 }
-                PulseSegmentButton(title: "TPS", isActive: aiEngine.menuBarDisplayMode == .tps, accent: theme.sky, theme: theme, horizontalPadding: 7.5, verticalPadding: 2.5, fontSize: 9.5) {
-                    aiEngine.menuBarDisplayMode = .tps
-                }
             }
             .padding(2)
             .background(theme.surface2, in: Capsule())
 
-            if aiEngine.menuBarDisplayMode != .tps {
-                Spacer(minLength: 2)
-                HStack(spacing: 1.5) {
-                    ForEach(MenuBarCostRange.allCases) { r in
-                        let label: String = (r == .sevenDays ? "7d" : (r == .thirtyDays ? "30d" : "全部"))
-                        PulseSegmentButton(title: label, isActive: aiEngine.menuBarCostRange == r, accent: theme.sky, theme: theme, horizontalPadding: 6, verticalPadding: 2.5, fontSize: 9) {
-                            aiEngine.menuBarCostRange = r
-                        }
+            Spacer(minLength: 2)
+            HStack(spacing: 1.5) {
+                ForEach(MenuBarCostRange.allCases) { r in
+                    let label: String = (r == .sevenDays ? "7d" : (r == .thirtyDays ? "30d" : "全部"))
+                    PulseSegmentButton(title: label, isActive: aiEngine.menuBarCostRange == r, accent: theme.sky, theme: theme, horizontalPadding: 6, verticalPadding: 2.5, fontSize: 9) {
+                        aiEngine.menuBarCostRange = r
                     }
                 }
-                .padding(2)
-                .background(theme.surface2, in: Capsule())
             }
+            .padding(2)
+            .background(theme.surface2, in: Capsule())
             Spacer(minLength: 0)
         }
     }
