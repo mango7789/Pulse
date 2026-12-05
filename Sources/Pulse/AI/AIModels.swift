@@ -1,0 +1,451 @@
+import Foundation
+
+enum AIProvider: String, CaseIterable, Identifiable, Sendable {
+    case gpt = "GPT"
+    case gemini = "Gemini"
+    case claude = "Claude"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .gpt: return "GPT (Codex)"
+        case .gemini: return "Gemini (Antigravity)"
+        case .claude: return "Claude (Claude Code)"
+        }
+    }
+
+    var shortName: String { rawValue }
+}
+
+enum SessionActivityState: Equatable, Sendable {
+    case idle
+    case completed
+    case stalled(minutes: Int)
+    case running(detail: String)
+    case needsAction(reason: String)
+
+    var priority: Int {
+        switch self {
+        case .idle, .completed: return 0
+        case .stalled: return 1
+        case .running: return 2
+        case .needsAction: return 3
+        }
+    }
+
+    var isRunning: Bool {
+        if case .running = self { return true }
+        return false
+    }
+
+    var isNeedsAction: Bool {
+        if case .needsAction = self { return true }
+        return false
+    }
+
+    var label: String {
+        switch self {
+        case .idle: return "空闲"
+        case .completed: return "已完成"
+        case .stalled(let minutes): return "暂无新输出 · 已等待 \(minutes) 分钟"
+        case .running(let detail): return detail.isEmpty ? "运行中" : detail
+        case .needsAction(let reason): return reason.isEmpty ? "等待操作" : reason
+        }
+    }
+}
+
+struct RequestRecord: Sendable {
+    let provider: AIProvider
+    let model: String
+    let timestamp: Date
+    let inputTokens: Int
+    let cachedTokens: Int
+    let outputTokens: Int
+    var tps: Double?
+    var requestCount: Int = 1
+    var isDetail = true
+    var measuredRequestCount: Int?
+    var billableCachedTokens: Int?
+    var lastMeasuredTPS: (date: Date, value: Double)?
+
+    var host: String? = nil
+    var project = Project.unknown
+    var projectName: String { project.projectName }
+    var projectPath: String? { project.projectPath }
+
+    var totalTokens: Int {
+        inputTokens + outputTokens
+    }
+
+    var measuredTPS: (date: Date, value: Double)? {
+        isDetail ? tps.map { (timestamp, $0) } : lastMeasuredTPS
+    }
+}
+
+extension Sequence where Element == RequestRecord {
+    var requestCount: Int { reduce(0) { $0 + $1.requestCount } }
+
+    var latestMeasuredTPS: Double? {
+        var latest: (date: Date, value: Double)?
+        for record in self {
+            guard let sample = record.measuredTPS else { continue }
+            if let latest, latest.date >= sample.0 { continue }
+            latest = sample
+        }
+        return latest?.value
+    }
+
+    var averageTPS: Double? {
+        var sum = 0.0
+        var count = 0
+        for record in self {
+            guard let tps = record.tps else { continue }
+            let samples = record.measuredRequestCount ?? record.requestCount
+            sum += tps * Double(samples)
+            count += samples
+        }
+        return count > 0 ? sum / Double(count) : nil
+    }
+}
+
+struct ActiveSession: Identifiable, Equatable, Sendable {
+    let id: String
+    let provider: AIProvider
+    let sourceApp: String
+    let title: String
+    let model: String
+    let state: SessionActivityState
+    let updatedAt: Date
+    let totalTokens: Int
+    let latestTPS: Double?
+    var host: String? = nil
+    var project = Project.unknown
+    var stateLabel: String {
+        if host != nil, case .stalled = state {
+            return SessionActivityState.stalled(minutes: max(0, Int(Date().timeIntervalSince(updatedAt) / 60))).label
+        }
+        return state.label
+    }
+    var cwd: String? { project.cwd }
+    var projectName: String { project.projectName }
+    var projectPath: String? { project.projectPath }
+    let lastViewedAt: Date?
+
+    init(
+        id: String,
+        provider: AIProvider,
+        sourceApp: String,
+        title: String,
+        model: String,
+        state: SessionActivityState,
+        updatedAt: Date,
+        totalTokens: Int,
+        latestTPS: Double?,
+        lastViewedAt: Date? = nil, project: Project = .unknown, host: String? = nil
+    ) {
+        self.host = host
+        self.project = project
+        self.id = id
+        self.provider = provider
+        self.sourceApp = sourceApp
+        self.title = title
+        self.model = model
+        self.state = state
+        self.updatedAt = updatedAt
+        self.totalTokens = totalTokens
+        self.latestTPS = latestTPS
+        self.lastViewedAt = lastViewedAt
+    }
+}
+
+struct ModelAggregate: Identifiable, Sendable {
+    var id: String { "\(provider.rawValue)::\(model)" }
+    let provider: AIProvider
+    let model: String
+    let requestCount: Int
+    let inputTokens: Int
+    let cachedTokens: Int
+    let outputTokens: Int
+    let avgTPS: Double?
+    let latestTPS: Double?
+    let lastActive: Date
+
+    var totalTokens: Int { inputTokens + outputTokens }
+}
+
+enum TimeRangeFilter: String, CaseIterable, Identifiable, Sendable {
+    case today = "近1天"
+    case sevenDays = "7天"
+    case thirtyDays = "30天"
+    case all = "全部"
+
+    var id: String { rawValue }
+
+    func startDate(at now: Date = Date()) -> Date? {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: now)
+        switch self {
+        case .today:
+            return now.addingTimeInterval(-24 * 3600)
+        case .sevenDays:
+            return cal.date(byAdding: .day, value: -6, to: today)
+        case .thirtyDays:
+            return cal.date(byAdding: .day, value: -29, to: today)
+        case .all:
+            return nil
+        }
+    }
+}
+
+enum MenuBarDisplayMode: String, CaseIterable, Identifiable, Sendable {
+    case iconOnly = "none"
+    case tps = "tps"
+    case cost = "cost"
+    case tokens = "tokens"
+
+    var id: String { rawValue }
+}
+
+enum MenuBarCostRange: String, CaseIterable, Identifiable, Sendable {
+    case sevenDays = "7d"
+    case thirtyDays = "30d"
+    case all = "all"
+
+    var id: String { rawValue }
+
+    var tooltipLabel: String {
+        switch self {
+        case .sevenDays: return "近 7 天"
+        case .thirtyDays: return "近 30 天"
+        case .all: return "全部"
+        }
+    }
+}
+
+enum ProviderFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "全部"
+    case gpt = "GPT"
+    case gemini = "Gemini"
+    case claude = "Claude"
+
+    var id: String { rawValue }
+
+    func includes(_ provider: AIProvider) -> Bool {
+        self == .all || rawValue == provider.rawValue
+    }
+}
+
+enum Pricing {
+    struct Estimate {
+        var estimatedCostUSD = 0.0
+        var cacheSavedUSD = 0.0
+        var pricedRequests = 0
+    }
+
+    private struct Rates {
+        let input: Double
+        let cached: Double
+        let output: Double
+    }
+
+    /// Keep amounts in the original integer rate units until all rows have been summed.
+    struct Charge {
+        var cost = 0.0
+        var savings = 0.0
+        var count = 0
+        var usd: Double { cost / 1_000_000_000 }
+
+        mutating func add(_ charge: Charge) {
+            cost += charge.cost
+            savings += charge.savings
+            count += charge.count
+        }
+    }
+
+    struct Calculator {
+        private var known = [String: Rates]()
+        private var unpriced = Set<String>()
+
+        mutating func charge(for record: RequestRecord) -> Charge {
+            let rates: Rates
+            if let cached = known[record.model] { rates = cached }
+            else if unpriced.contains(record.model) { return Charge() }
+            else if let rate = Pricing.rates(for: record.model) { known[record.model] = rate; rates = rate }
+            else { unpriced.insert(record.model); return Charge() }
+            let cached = Double(record.billableCachedTokens ?? min(max(record.cachedTokens, 0), max(record.inputTokens, 0)))
+            let uncached = max(0, Double(record.inputTokens) - cached)
+            let output = Double(max(record.outputTokens, 0))
+            return Charge(cost: uncached * rates.input + cached * rates.cached + output * rates.output,
+                          savings: cached * (rates.input - rates.cached), count: record.requestCount)
+        }
+    }
+
+    static func estimate(_ records: some Sequence<RequestRecord>) -> Estimate {
+        var calculator = Calculator(), total = Charge()
+        for record in records { total.add(calculator.charge(for: record)) }
+        return Estimate(estimatedCostUSD: total.usd, cacheSavedUSD: total.savings / 1_000_000_000, pricedRequests: total.count)
+    }
+
+    // Milli-USD per million tokens. Claude cache creation counts as uncached input.
+    private static func rates(for model: String) -> Rates? {
+        let name = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let modelID = name.split(separator: "/").last.map(String.init) ?? name
+        if modelID.hasPrefix("gemini") {
+            if modelID.contains("flash") {
+                return Rates(input: 300, cached: 75, output: 2500)
+            }
+            return Rates(input: 1250, cached: 310, output: 10000)
+        }
+        if modelID.contains("mini") || modelID.contains("luna") || modelID.contains("auto-review") {
+            return Rates(input: 500, cached: 125, output: 4000)
+        }
+        if ["gpt-5.5", "gpt-5.6", "gpt-6", "gpt-reserve", "astra", "sol", "terra"].contains(where: { modelID.hasPrefix($0) }) {
+            return Rates(input: 2500, cached: 625, output: 15000)
+        }
+        if ["claude-opus", "opus"].contains(where: { modelID.hasPrefix($0) }) {
+            return Rates(input: 5000, cached: 500, output: 25000)
+        }
+        if ["claude-sonnet", "sonnet"].contains(where: { modelID.hasPrefix($0) }) {
+            return Rates(input: 3000, cached: 300, output: 15000)
+        }
+        if ["claude-haiku", "haiku"].contains(where: { modelID.hasPrefix($0) }) {
+            return Rates(input: 800, cached: 80, output: 4000)
+        }
+        return nil
+    }
+}
+
+struct QuotaWindow: Sendable {
+    let label: String          // e.g. "5 小时窗口" or "7 天窗口"
+    let usedPercent: Double    // 0...100
+    let resetsAt: Date?
+    let windowMinutes: Int
+}
+
+struct CodexQuotaInfo: Sendable {
+    let planType: String       // e.g. "prolite", "plus", "pro"
+    let primary: QuotaWindow?
+    let secondary: QuotaWindow?
+    let hasCredits: Bool
+    let unlimited: Bool
+    let creditBalance: String?
+    let recordedAt: Date
+}
+
+/// Immutable arrays share their storage with the per-file parser until the next append.
+struct RecordBatch: Sendable {
+    let revision: UUID
+    let records: [RequestRecord]
+}
+
+/// Session-only log events leave the request revision and sorted history intact.
+struct RequestHistory {
+    var rows = [RequestRecord]() { didSet { changed = true } }
+    private var changed = false
+    private var revision = UUID()
+
+    mutating func batch() -> RecordBatch? {
+        guard !rows.isEmpty else { return nil }
+        if changed { revision = UUID(); changed = false }
+        return RecordBatch(revision: revision, records: rows)
+    }
+}
+
+struct CollectorSnapshot: Sendable {
+    let batches: [RecordBatch]
+    var records: [RequestRecord] {
+        if batches.count == 1 { return batches[0].records }
+        return batches.flatMap(\.records)
+    }
+    let sessions: [ActiveSession]
+    let quotaSamples: [CodexQuotaInfo]
+    let health: [CollectorHealth]
+    let codexQuota: CodexQuotaInfo?
+
+    init(records: [RequestRecord], sessions: [ActiveSession], codexQuota: CodexQuotaInfo? = nil, quotaSamples: [CodexQuotaInfo] = [], health: [CollectorHealth] = []) {
+        self.init(batches: records.isEmpty ? [] : [RecordBatch(revision: UUID(), records: records)],
+                  sessions: sessions, codexQuota: codexQuota, quotaSamples: quotaSamples, health: health)
+    }
+
+    init(batches: [RecordBatch], sessions: [ActiveSession], codexQuota: CodexQuotaInfo? = nil,
+         quotaSamples: [CodexQuotaInfo] = [], health: [CollectorHealth] = []) {
+        self.quotaSamples = quotaSamples
+        self.health = health
+        self.batches = batches
+        self.sessions = sessions
+        self.codexQuota = codexQuota
+    }
+}
+
+enum AIFormatters {
+    static func tokens(_ value: Int) -> String {
+        let v = max(0, value)
+        if v >= 1_000_000_000_000_000 {
+            return String(format: "%.2fP", Double(v) / 1_000_000_000_000_000.0)
+        } else if v >= 1_000_000_000_000 {
+            return String(format: "%.2fT", Double(v) / 1_000_000_000_000.0)
+        } else if v >= 1_000_000_000 {
+            return String(format: "%.2fB", Double(v) / 1_000_000_000.0)
+        } else if v >= 1_000_000 {
+            return String(format: "%.2fM", Double(v) / 1_000_000.0)
+        } else if v >= 1_000 {
+            return String(format: "%.1fK", Double(v) / 1_000.0)
+        }
+        return "\(v)"
+    }
+
+    static func compactUSD(_ value: Double) -> String {
+        let v = max(0, value.isFinite ? value : 0)
+        if v >= 1_000_000_000_000 {
+            return String(format: "$%.2fT", v / 1_000_000_000_000.0)
+        } else if v >= 1_000_000_000 {
+            return String(format: "$%.2fB", v / 1_000_000_000.0)
+        } else if v >= 1_000_000 {
+            return String(format: "$%.2fM", v / 1_000_000.0)
+        } else if v >= 1_000 {
+            return String(format: "$%.2fK", v / 1_000.0)
+        } else {
+            return String(format: "$%.2f", v)
+        }
+    }
+
+    static func compactTokens(_ value: Int) -> String {
+        let v = max(0, value)
+        if v >= 1_000_000_000_000_000 {
+            return String(format: "%.2fP", Double(v) / 1_000_000_000_000_000.0)
+        } else if v >= 1_000_000_000_000 {
+            return String(format: "%.2fT", Double(v) / 1_000_000_000_000.0)
+        } else if v >= 1_000_000_000 {
+            return String(format: "%.2fB", Double(v) / 1_000_000_000.0)
+        } else if v >= 1_000_000 {
+            return String(format: "%.2fM", Double(v) / 1_000_000.0)
+        } else if v >= 1_000 {
+            return String(format: "%.2fK", Double(v) / 1_000.0)
+        } else {
+            return "\(v)"
+        }
+    }
+
+    static func tps(_ value: Double?) -> String {
+        guard let value, value.isFinite, value > 0 else { return "--" }
+        if value >= 100 {
+            return String(format: "%.0f t/s", value)
+        }
+        return String(format: "%.1f t/s", value)
+    }
+
+    static func relativeTime(_ date: Date) -> String {
+        let diff = Int(Date().timeIntervalSince(date))
+        if diff < 5 { return "刚刚" }
+        if diff < 60 { return "\(diff)秒前" }
+        if diff < 3600 { return "\(diff / 60)分钟前" }
+        if diff < 86400 { return "\(diff / 3600)小时前" }
+        return "\(diff / 86400)天前"
+    }
+
+    static func parseISO8601(_ str: String) -> Date? {
+        let text = str.contains(" ") ? str.replacingOccurrences(of: " ", with: "T") : str
+        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: text.contains(".")).parse(text)
+    }
+}

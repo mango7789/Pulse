@@ -1,0 +1,503 @@
+import Combine
+import CryptoKit
+import Foundation
+import zlib
+
+struct RemoteHostStatus {
+    let host: String
+    var enabled: Bool
+    var isSyncing = false
+    var lastSyncAt: Date?
+    var lastError: String?
+    var payloadBytes = 0
+    var recordCount = 0
+}
+
+private struct RemoteError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+struct RemoteResult: Sendable {
+    let snapshot: CollectorSnapshot
+    let etag: String?
+    let date: Date
+    let bytes: Int
+    let recordCount: Int
+}
+
+@MainActor
+final class RemoteSyncManager: ObservableObject {
+    private static let defaultHosts = ["30", "144"]
+    // The standalone --probe binary shares the app's preference domain.
+    private let defaults: UserDefaults
+    private var custom: [String]
+    private var enabled: [String]
+    private var loaded = Set<String>()
+    private var generations = [String: Int]()
+    private var inFlight = Set<String>()
+    private var pending = [String]()
+    private var retries = [String: (delay: TimeInterval, after: Date)]()
+    private var etags = [String: String]()
+    private var snapshots = [String: CollectorSnapshot]()
+    private var started = false
+    private var timer: Timer?
+    @Published private(set) var statuses: [RemoteHostStatus]
+    var onUpdate: (() -> Void)?
+
+    init(defaults: UserDefaults? = nil) {
+        let resolvedDefaults: UserDefaults
+        if let defaults {
+            resolvedDefaults = defaults
+        } else {
+            let std = UserDefaults.standard
+            // One-time migration from legacy TokenPulse preferences so Pulse is 100% standalone
+            if std.object(forKey: "remoteHosts") == nil,
+               let legacy = UserDefaults(suiteName: "com.mango.TokenPulse") {
+                if let legacyHosts = legacy.stringArray(forKey: "remoteHosts") {
+                    std.set(legacyHosts, forKey: "remoteHosts")
+                }
+                if let legacyCustom = legacy.stringArray(forKey: "customRemoteHosts") {
+                    std.set(legacyCustom, forKey: "customRemoteHosts")
+                }
+            }
+            resolvedDefaults = std
+        }
+        self.defaults = resolvedDefaults
+        let saved = resolvedDefaults.object(forKey: "remoteHosts") == nil
+            ? Self.defaultHosts : resolvedDefaults.stringArray(forKey: "remoteHosts") ?? []
+        enabled = Self.unique(saved)
+        custom = Self.unique(resolvedDefaults.stringArray(forKey: "customRemoteHosts") ?? [])
+        let candidates = Self.unique(Self.defaultHosts + enabled + custom)
+        statuses = candidates.map { RemoteHostStatus(host: $0, enabled: saved.contains($0)) }
+    }
+
+    var enabledHosts: [String] { enabled }
+    var cachedSnapshots: [CollectorSnapshot] { enabled.compactMap { snapshots[$0] } }
+
+    // An hourly bucket has one representative timestamp. Evaluate its rolling
+    // window at the last observation on that host, as the collector did.
+    var rollingDayStarts: [String: Date] {
+        var starts = [String: Date]()
+        for status in statuses where etags[status.host] != nil {
+            starts[status.host] = status.lastSyncAt?.addingTimeInterval(-86400)
+        }
+        return starts
+    }
+
+    // Shell-safe aliases also make the clipboard's "ssh <host>" directly usable.
+    nonisolated static func validHost(_ host: String) -> Bool {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-@+:")
+        return !host.isEmpty && host.utf8.count <= 120 && host != "." && host != ".."
+            && !host.hasPrefix("-") && host.unicodeScalars.allSatisfy(allowed.contains)
+    }
+
+    nonisolated private static func unique(_ hosts: [String]) -> [String] {
+        var seen = Set<String>()
+        return hosts.filter { validHost($0) && seen.insert($0).inserted }
+    }
+
+    nonisolated static func discover(_ config: String) -> [String] {
+        var hosts = [String]()
+        var block = [String]()
+        var localForward = false
+        for line in config.components(separatedBy: .newlines) {
+            let directive = line.prefix { $0 != "#" }
+            let parts = directive.split { $0.isWhitespace || $0 == "=" }
+            guard let key = parts.first?.lowercased() else { continue }
+            if key == "host" || key == "match" {
+                if !localForward { hosts += block }
+                block = key == "host" ? parts.dropFirst().map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) } : []
+                localForward = false
+            } else if key == "localforward" { localForward = true }
+        }
+        if !localForward { hosts += block }
+        return unique(hosts.filter { $0.lowercased() != "github.com" })
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        Task {
+            let hosts = await Task.detached(priority: .utility) {
+                let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
+                return Self.discover((try? String(contentsOf: config, encoding: .utf8)) ?? "")
+            }.value
+            let known = Set(statuses.map(\.host))
+            statuses += hosts.filter { !known.contains($0) }.map { RemoteHostStatus(host: $0, enabled: false) }
+        }
+        syncNow()
+        updateTimer()
+    }
+
+    private func updateTimer() {
+        guard started && !enabled.isEmpty else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
+        timer = .scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.enqueueDueHosts() }
+        }
+        timer?.tolerance = 6
+    }
+
+    func stop() {
+        started = false
+        pending.removeAll()
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func addHost(_ host: String) {
+        guard Self.validHost(host) else { return }
+        if !custom.contains(host) {
+            custom.append(host)
+            defaults.set(custom, forKey: "customRemoteHosts")
+        }
+        if !statuses.contains(where: { $0.host == host }) {
+            statuses.append(RemoteHostStatus(host: host, enabled: false))
+        }
+        setEnabled(true, host: host)
+    }
+
+    func setEnabled(_ flag: Bool, host: String) {
+        guard let index = statuses.firstIndex(where: { $0.host == host }), statuses[index].enabled != flag else { return }
+        generations[host, default: 0] += 1
+        statuses[index].enabled = flag
+        if flag { enabled.append(host) } else { enabled.removeAll { $0 == host } }
+        defaults.set(enabled, forKey: "remoteHosts")
+        updateTimer()
+        onUpdate?()
+        if flag { enqueue([host]) }
+        else {
+            pending.removeAll { $0 == host }
+            retries.removeValue(forKey: host)
+            snapshots.removeValue(forKey: host)
+            etags.removeValue(forKey: host)
+            loaded.remove(host)
+        }
+    }
+
+    func syncNow() { enqueue(enabled) }
+
+    private func enqueueDueHosts() {
+        let now = Date()
+        enqueue(enabled.filter { (retries[$0]?.after ?? .distantPast) <= now })
+    }
+
+    private func enqueue(_ hosts: [String]) {
+        for host in hosts where !pending.contains(host) && !inFlight.contains(host) { pending.append(host) }
+        drain()
+    }
+
+    private func drain() {
+        while inFlight.count < 2 && !pending.isEmpty {
+            let host = pending.removeFirst()
+            if enabled.contains(host) { sync(host) }
+        }
+    }
+
+    private func apply(_ result: RemoteResult, host: String, index: Int) {
+        etags[host] = result.etag
+        snapshots[host] = result.snapshot
+        statuses[index].lastSyncAt = result.date
+        statuses[index].payloadBytes = result.bytes
+        statuses[index].recordCount = result.recordCount
+        statuses[index].lastError = nil
+    }
+
+    private func sync(_ host: String) {
+        guard inFlight.insert(host).inserted, let index = statuses.firstIndex(where: { $0.host == host }) else { return }
+        statuses[index].isSyncing = true
+        let generation = generations[host, default: 0]
+        let first = loaded.insert(host).inserted
+        Task {
+            if first, let cached = await Task.detached(priority: .utility, operation: {
+                try? RemoteTransport.load(host)
+            }).value, statuses[index].enabled, generations[host, default: 0] == generation {
+                apply(cached, host: host, index: index)
+                onUpdate?()
+            }
+            defer {
+                statuses[index].isSyncing = false
+                inFlight.remove(host)
+                if timer != nil, statuses[index].enabled, generations[host, default: 0] != generation {
+                    enqueue([host])
+                } else { drain() }
+            }
+            guard statuses[index].enabled, generations[host, default: 0] == generation else { return }
+            do {
+                let result = try await RemoteTransport.fetch(host, etag: etags[host])
+                guard statuses[index].enabled, generations[host, default: 0] == generation else { return }
+                if let result {
+                    apply(result, host: host, index: index)
+                    onUpdate?()
+                } else {
+                    statuses[index].lastSyncAt = Date()
+                    statuses[index].lastError = nil
+                }
+                retries.removeValue(forKey: host)
+            } catch {
+                guard statuses[index].enabled, generations[host, default: 0] == generation else { return }
+                let delay = min((retries[host]?.delay ?? 30) * 2, 900)
+                retries[host] = (delay, Date().addingTimeInterval(delay))
+                statuses[index].lastError = error.localizedDescription
+            }
+        }
+    }
+
+    // CLI entry point. Disk-only, with no timers or SSH processes.
+    func loadOffline() {
+        for (index, status) in statuses.enumerated() where status.enabled {
+            do { apply(try RemoteTransport.load(status.host), host: status.host, index: index) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { continue }
+            catch { statuses[index].lastError = error.localizedDescription }
+        }
+    }
+}
+
+enum RemoteTransport {
+    private static let collectorRevision = SHA256.hash(data: Data(RemoteCollectorScript.source.utf8))
+        .prefix(12).map { String(format: "%02x", $0) }.joined()
+
+    static func cacheURL(_ host: String) -> URL {
+        let alphabet = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        let safe: String
+        if host != ".", host != "..", !host.hasPrefix("_ssh_"), host.unicodeScalars.allSatisfy(alphabet.contains) {
+            safe = host
+        } else {
+            // Reserve a separate namespace for punctuation, including user@host and IPv6.
+            safe = "_ssh_" + SHA256.hash(data: Data(host.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/TokenPulse/remotes")
+            .appendingPathComponent(safe).appendingPathComponent("snapshot.json.gz")
+    }
+
+    static func load(_ host: String) throws -> RemoteResult {
+        guard let result = try decode(Data(contentsOf: cacheURL(host), options: .mappedIfSafe), host: host) else {
+            throw RemoteError("本地缓存缺少完整快照")
+        }
+        return result
+    }
+
+    static func fetch(_ host: String, etag: String?) async throws -> RemoteResult? {
+        // Blocking pipe reads get a GCD worker, independent of Swift's cooperative pool.
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(with: Result { try receive(host, etag: etag) })
+            }
+        }
+    }
+
+    private static func receive(_ host: String, etag: String?) throws -> RemoteResult? {
+        let fm = FileManager.default
+        let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: temp) }
+        // File-backed stdin/stderr avoid SIGPIPE on connection refusal and pipe deadlocks.
+        let script = temp.appendingPathComponent("collector.py")
+        try Data(RemoteCollectorScript.source.utf8).write(to: script)
+        let input = try FileHandle(forReadingFrom: script)
+        defer { try? input.close() }
+        let diagnostic = temp.appendingPathComponent("stderr")
+        try Data().write(to: diagnostic)
+        let errors = try FileHandle(forWritingTo: diagnostic)
+        defer { try? errors.close() }
+
+        let ssh = Process()
+        ssh.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        let zone = TimeZone.current.identifier
+        // SSH joins command arguments into a remote shell command.
+        let quotedZone = "'" + zone.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        ssh.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new",
+                         "-o", "ClearAllForwardings=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
+                         host, "TOKENPULSE_REV=" + collectorRevision, "TOKENPULSE_TZ=" + quotedZone, "python3", "-"] + (etag.map { [$0] } ?? [])
+        let output = Pipe()
+        ssh.standardInput = input
+        ssh.standardOutput = output
+        ssh.standardError = errors
+        try ssh.run()
+        let data = try output.fileHandleForReading.readToEnd() ?? Data()
+        ssh.waitUntilExit()
+        guard ssh.terminationStatus == 0 else {
+            let stderr = (try? String(contentsOf: diagnostic, encoding: .utf8)) ?? ""
+            let last = stderr.split(whereSeparator: \.isNewline).last
+            throw RemoteError(last.map { String($0.prefix(180)) } ?? "SSH 退出码 \(ssh.terminationStatus)")
+        }
+        return try accept(data, host: host, etag: etag, file: cacheURL(host))
+    }
+
+    static func accept(_ data: Data, host: String, etag: String?, file: URL) throws -> RemoteResult? {
+        guard let result = try decode(data, host: host) else {
+            guard etag != nil else { throw RemoteError("首次同步缺少完整快照") }
+            return nil
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: file, options: .atomic)
+        return result
+    }
+
+    private static func decode(_ data: Data, host: String) throws -> RemoteResult? {
+        let decoder = JSONDecoder()
+        decoder.userInfo[RemotePayload.hostKey] = host
+        let payload = try decoder.decode(RemotePayload.self, from: inflateGzip(data))
+        return payload.result(bytes: data.count)
+    }
+
+    private static func inflateGzip(_ data: Data) throws -> Data {
+        let invalid = RemoteError("无效的 gzip 快照")
+        guard !data.isEmpty, let size = uInt(exactly: data.count) else { throw invalid }
+        var stream = z_stream()
+        guard inflateInit2_(&stream, 15 + 16, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw invalid }
+        defer { inflateEnd(&stream) }
+        return try data.withUnsafeBytes { input in
+            stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: Bytef.self).baseAddress)
+            stream.avail_in = size
+            var result = Data()
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            while true {
+                let status = buffer.withUnsafeMutableBufferPointer { out in
+                    stream.next_out = out.baseAddress
+                    stream.avail_out = uInt(out.count)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+                guard status == Z_OK || status == Z_STREAM_END else { throw invalid }
+                result.append(contentsOf: buffer.prefix(buffer.count - Int(stream.avail_out)))
+                if status == Z_STREAM_END {
+                    guard stream.avail_in == 0 else { throw invalid }
+                    return result
+                }
+            }
+        }
+    }
+}
+
+private enum RemotePayload: Decodable {
+    static let hostKey = CodingUserInfoKey(rawValue: "remoteHost")!
+    enum Keys: String, CodingKey { case v, ts, r, s, e, u, tpsCounts, billableCache, latestTPS }
+    case unchanged
+    case snapshot(CollectorSnapshot, Date, String?)
+
+    func result(bytes: Int) -> RemoteResult? {
+        guard case let .snapshot(snapshot, date, etag) = self else { return nil }
+        return RemoteResult(snapshot: snapshot, etag: etag, date: date, bytes: bytes, recordCount: snapshot.records.requestCount)
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        let version = try fields.decode(Int.self, forKey: .v)
+        guard (1...2).contains(version), let host = decoder.userInfo[Self.hostKey] as? String else {
+            throw RemoteError("不支持的远程快照版本")
+        }
+        if version == 2, try fields.decodeIfPresent(Int.self, forKey: .u) == 1 {
+            self = .unchanged
+            return
+        }
+        var tag: String?
+        if version == 2 {
+            let value = try fields.decode(String.self, forKey: .e)
+            guard (1...64).contains(value.utf8.count), value.utf8.allSatisfy({
+                (48...57).contains($0) || (97...102).contains($0)
+            }) else { throw RemoteError("无效的快照 ETag") }
+            tag = value
+        }
+        let latest = try fields.decodeIfPresent([String: [Double]].self, forKey: .latestTPS) ?? [:]
+        let samples = try fields.decodeIfPresent([String: Int].self, forKey: .tpsCounts) ?? [:]
+        let billed = try fields.decodeIfPresent([String: Int].self, forKey: .billableCache) ?? [:]
+        let date = try Date(timeIntervalSince1970: fields.decode(Double.self, forKey: .ts))
+        let prefix = "remote:\(host):"
+        func provider(_ row: inout UnkeyedDecodingContainer) throws -> AIProvider {
+            switch try row.decode(String.self) {
+            case "G": return .gpt
+            case "M": return .gemini
+            case "C": return .claude
+            default: throw RemoteError("无效的远程数据来源")
+            }
+        }
+        func project(_ row: inout UnkeyedDecodingContainer) throws -> Project {
+            let path = try row.decodeIfPresent(String.self).map { "remote://\(host)" + ($0.hasPrefix("/") ? "" : "/") + $0 }
+            return try Project(cwd: nil, projectPath: path, customName: row.decode(String.self))
+        }
+
+        var requests = try fields.nestedUnkeyedContainer(forKey: .r)
+        var records = [RequestRecord]()
+        records.reserveCapacity(requests.count ?? 0)
+        while !requests.isAtEnd {
+            var r = try requests.nestedUnkeyedContainer()
+            let id = try r.decode(String.self)
+            let prov = try provider(&r)
+            _ = try r.decode(String.self) // sourceApp
+            let model = try r.decode(String.self)
+            let timestamp = try Date(timeIntervalSince1970: r.decode(Double.self))
+            let inputTokens = try r.decode(Int.self)
+            let cachedTokens = try r.decode(Int.self)
+            let outputTokens = try r.decode(Int.self)
+            _ = try r.decode(Int.self) // reasoningTokens
+            _ = try r.decodeIfPresent(Double.self) // durationSec
+            let tps = try r.decodeIfPresent(Double.self)
+            _ = try r.decode(String.self) // sessionId
+            _ = try r.decode(String.self) // sessionTitle
+            var record = try RequestRecord(
+                provider: prov,
+                model: model,
+                timestamp: timestamp,
+                inputTokens: inputTokens,
+                cachedTokens: cachedTokens,
+                outputTokens: outputTokens,
+                tps: tps,
+                host: host,
+                project: project(&r)
+            )
+            if version == 2 {
+                record.requestCount = try r.decode(Int.self)
+                let detail = try r.decode(Int.self)
+                guard record.requestCount >= 1, detail == 0 || (detail == 1 && record.requestCount == 1) else {
+                    throw RemoteError("无效的远程请求计数")
+                }
+                record.isDetail = detail == 1
+                if let sample = latest[id] {
+                    guard sample.count == 2 else { throw RemoteError("无效的最近 TPS") }
+                    record.lastMeasuredTPS = (Date(timeIntervalSince1970: sample[0]), sample[1])
+                }
+                if let n = samples[id] {
+                    guard record.tps != nil, (1...record.requestCount).contains(n) else {
+                        throw RemoteError("无效的 TPS 样本数")
+                    }
+                    record.measuredRequestCount = n
+                }
+                if let cached = billed[id] {
+                    guard cached >= 0, cached <= min(record.cachedTokens, record.inputTokens) else {
+                        throw RemoteError("无效的计费缓存数")
+                    }
+                    record.billableCachedTokens = cached
+                }
+            }
+            records.append(record)
+        }
+        var summaries = try fields.nestedUnkeyedContainer(forKey: .s)
+        var sessions = [ActiveSession]()
+        while !summaries.isAtEnd {
+            var r = try summaries.nestedUnkeyedContainer()
+            let id = try prefix + r.decode(String.self)
+            let source = try provider(&r)
+            let app = try r.decode(String.self), title = try r.decode(String.self), model = try r.decode(String.self)
+            let activity: SessionActivityState
+            switch try r.decode(String.self) {
+            case "running": activity = try .running(detail: r.decode(String.self))
+            case "needsAction": activity = try .needsAction(reason: r.decode(String.self))
+            case "stalled": activity = try .stalled(minutes: r.decode(Int.self))
+            case "idle": _ = try r.decode(String.self); activity = .idle
+            case "completed": _ = try r.decode(String.self); activity = .completed
+            default: throw RemoteError("无效的远程会话状态")
+            }
+            sessions.append(try ActiveSession(id: id, provider: source, sourceApp: app, title: title, model: model,
+                state: activity, updatedAt: Date(timeIntervalSince1970: r.decode(Double.self)), totalTokens: r.decode(Int.self),
+                latestTPS: r.decodeIfPresent(Double.self), project: project(&r), host: host))
+        }
+        self = .snapshot(CollectorSnapshot(records: records, sessions: sessions), date, tag)
+    }
+}

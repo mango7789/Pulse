@@ -1,0 +1,734 @@
+import AppKit
+import Combine
+import Darwin
+import QuartzCore
+import SwiftUI
+
+private let showPopoverNotification = Notification.Name("com.mango.Pulse.ShowPopover")
+
+// MARK: - Lightweight CoreGraphics Mini Sparkline for Menu Bar
+
+private final class MenuBarSparklineView: NSView {
+    var values: [Double] = [] {
+        didSet { needsDisplay = true }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: 22, height: 14)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 4, h > 4 else { return }
+
+        let framePath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 2.5, yRadius: 2.5)
+        NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+        framePath.lineWidth = 0.75
+        framePath.stroke()
+
+        let count = values.count
+        guard count > 0 else { return }
+
+        let maxSlots = 12
+        let slice = values.suffix(maxSlots)
+        let innerW = w - 3.0
+        let innerH = h - 3.0
+        let barW = innerW / CGFloat(maxSlots)
+        let startSlot = maxSlots - slice.count
+
+        for (i, val) in slice.enumerated() {
+            let clamped = min(100, max(0, val))
+            let ratio = CGFloat(clamped / 100.0)
+            let barH = max(1.0, innerH * ratio)
+            let x = 1.5 + CGFloat(startSlot + i) * barW
+            let rect = NSRect(x: x + 0.25, y: 1.5, width: max(0.8, barW - 0.5), height: barH)
+
+            if clamped >= 80 {
+                NSColor.systemRed.withAlphaComponent(0.92).setFill()
+            } else if clamped >= 50 {
+                NSColor.systemOrange.withAlphaComponent(0.88).setFill()
+            } else {
+                NSColor.labelColor.withAlphaComponent(0.78).setFill()
+            }
+            NSBezierPath(rect: rect).fill()
+        }
+    }
+}
+
+// MARK: - Crisp Native Vertical Divider Between Model & System Menu Bar Sections
+
+private final class MenuBarDividerView: NSView {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: 1.5, height: 14)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let barW: CGFloat = 1.2
+        let barH: CGFloat = 12.0
+        let rect = NSRect(
+            x: (bounds.width - barW) * 0.5,
+            y: (bounds.height - barH) * 0.5,
+            width: barW,
+            height: barH
+        )
+        NSColor.labelColor.withAlphaComponent(0.30).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: barW * 0.5, yRadius: barW * 0.5).fill()
+    }
+}
+
+// MARK: - Compact Two-Line Metric Slot
+
+@MainActor
+private final class MenuBarMetricSlot {
+    let stack: NSStackView
+    let topLabel: NSTextField
+    let bottomLabel: NSTextField
+    var lastColorBucket: Int = -1
+
+    init(topText: String, bottomText: String, monoBottom: Bool) {
+        let top = Self.makeLabel(topText, size: 9.4, weight: .medium, alpha: 0.88, monospaced: true)
+        let bot = Self.makeLabel(bottomText, size: 7.9, weight: .regular, alpha: 0.72, monospaced: monoBottom)
+
+        let st = NSStackView(views: [top, bot])
+        st.orientation = .vertical
+        st.alignment = .centerX
+        st.spacing = -1.5
+        st.detachesHiddenViews = true
+
+        self.stack = st
+        self.topLabel = top
+        self.bottomLabel = bot
+    }
+
+    func applyColorBucket(_ bucket: Int) {
+        guard bucket != lastColorBucket else { return }
+        lastColorBucket = bucket
+        switch bucket {
+        case 2:
+            topLabel.textColor = .systemRed
+            topLabel.alphaValue = 0.96
+        case 1:
+            topLabel.textColor = .systemOrange
+            topLabel.alphaValue = 0.92
+        default:
+            topLabel.textColor = .labelColor
+            topLabel.alphaValue = 0.88
+        }
+    }
+
+    private static func makeLabel(
+        _ text: String,
+        size: CGFloat,
+        weight: NSFont.Weight,
+        alpha: CGFloat,
+        monospaced: Bool
+    ) -> NSTextField {
+        let lbl = NSTextField(labelWithString: text)
+        lbl.font = monospaced
+            ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+            : NSFont.systemFont(ofSize: size, weight: weight)
+        lbl.textColor = .labelColor
+        lbl.alphaValue = alpha
+        lbl.alignment = .center
+        lbl.lineBreakMode = .byClipping
+        return lbl
+    }
+}
+
+// MARK: - Unified Pulse AppDelegate
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private var statusItem: NSStatusItem!
+    private var aiContainer: NSView!
+    private var aiContainerWidth: NSLayoutConstraint!
+    private var aiTextField: NSTextField!
+    private var aiRunningImageView: NSImageView!
+    private var dividerView: MenuBarDividerView!
+    private var sparklineView: MenuBarSparklineView!
+    private var slots: [MenuBarMetric: MenuBarMetricSlot] = [:]
+    private var rootRowStack: NSStackView!
+
+    private var popover: NSPopover!
+    private var hostingController: NSHostingController<PopoverView>?
+
+    private let monitor = SystemMonitor()
+    private let aiEngine = MonitorEngine()
+
+    private var lastAppliedLength: CGFloat = -1
+    private var lastMenuBarReading = MenuBarReading()
+    private var distributedObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var idleTeardownWorkItem: DispatchWorkItem?
+    private var cancellables = Set<AnyCancellable>()
+
+    // Pre-rendered running animation state (0 timers & 0 bitmaps when idle)
+    private var waveTimer: Timer?
+    private var wavePhase: Double = 0
+    private var waveSpeed: Double = 0.74
+    private var runningFrameKey: String = ""
+    private var runningFrames: [NSImage] = []
+    private var lastFrameIndex: Int = -1
+    private var lastMenuBarIsDark: Bool?
+    private var isScreenSuspended: Bool = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let bundleId = Bundle.main.bundleIdentifier {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+                .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            if !others.isEmpty {
+                DistributedNotificationCenter.default().postNotificationName(
+                    showPopoverNotification,
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
+        NSApp.setActivationPolicy(.accessory)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.title = ""
+            button.image = nil
+
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 38, height: 20))
+            container.translatesAutoresizingMaskIntoConstraints = false
+            let wConstraint = container.widthAnchor.constraint(equalToConstant: 38)
+            NSLayoutConstraint.activate([
+                wConstraint,
+                container.heightAnchor.constraint(equalToConstant: 20)
+            ])
+            container.isHidden = !monitor.showMenuBarECG
+            self.aiContainer = container
+            self.aiContainerWidth = wConstraint
+
+            let aiLabel = NSTextField(labelWithString: "$0.00")
+            aiLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+            aiLabel.textColor = .labelColor
+            aiLabel.alignment = .center
+            aiLabel.lineBreakMode = .byClipping
+            aiLabel.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(aiLabel)
+            NSLayoutConstraint.activate([
+                aiLabel.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                aiLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+            ])
+            self.aiTextField = aiLabel
+
+            let runningImgView = NSImageView(frame: NSRect(x: 0, y: 0, width: 38, height: 20))
+            runningImgView.imageScaling = .scaleNone
+            runningImgView.imageAlignment = .alignCenter
+            runningImgView.isHidden = true
+            runningImgView.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(runningImgView)
+            NSLayoutConstraint.activate([
+                runningImgView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                runningImgView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                runningImgView.topAnchor.constraint(equalTo: container.topAnchor),
+                runningImgView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+            ])
+            self.aiRunningImageView = runningImgView
+
+            let divider = MenuBarDividerView(frame: NSRect(x: 0, y: 0, width: 1.5, height: 14))
+            divider.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                divider.widthAnchor.constraint(equalToConstant: 1.5),
+                divider.heightAnchor.constraint(equalToConstant: 14)
+            ])
+            divider.isHidden = true
+            self.dividerView = divider
+
+            let spark = MenuBarSparklineView(frame: NSRect(x: 0, y: 0, width: 22, height: 14))
+            spark.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                spark.widthAnchor.constraint(equalToConstant: 22),
+                spark.heightAnchor.constraint(equalToConstant: 14)
+            ])
+            spark.isHidden = !monitor.showMenuBarSparkline
+            self.sparklineView = spark
+
+            let cpuSlot = MenuBarMetricSlot(topText: "--%", bottomText: "CPU", monoBottom: false)
+            let memSlot = MenuBarMetricSlot(topText: "--%", bottomText: "MEM", monoBottom: false)
+            let netSlot = MenuBarMetricSlot(topText: "↓0K", bottomText: "↑0K", monoBottom: true)
+            let pwrSlot = MenuBarMetricSlot(topText: "--W", bottomText: "--°C", monoBottom: true)
+            let batSlot = MenuBarMetricSlot(topText: "--%", bottomText: "BAT", monoBottom: false)
+
+            slots = [
+                .cpu: cpuSlot,
+                .memory: memSlot,
+                .network: netSlot,
+                .power: pwrSlot,
+                .battery: batSlot
+            ]
+
+            var orderedViews: [NSView] = [container, divider, spark]
+            for metric in MenuBarMetric.allCases {
+                if let slot = slots[metric] {
+                    slot.stack.isHidden = !monitor.menuBarMetrics.contains(metric)
+                    orderedViews.append(slot.stack)
+                }
+            }
+
+            let hStack = NSStackView(views: orderedViews)
+            hStack.orientation = .horizontal
+            hStack.alignment = .centerY
+            hStack.spacing = 4.0
+            hStack.setCustomSpacing(6.5, after: container)
+            hStack.setCustomSpacing(6.5, after: divider)
+            hStack.detachesHiddenViews = true
+            hStack.translatesAutoresizingMaskIntoConstraints = false
+            button.addSubview(hStack)
+
+            NSLayoutConstraint.activate([
+                hStack.centerXAnchor.constraint(equalTo: button.centerXAnchor),
+                hStack.centerYAnchor.constraint(equalTo: button.centerYAnchor)
+            ])
+
+            self.rootRowStack = hStack
+            statusItem.length = 48
+        }
+
+        popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
+        applyPopoverAppearance(monitor.appearanceMode)
+
+        distributedObserver = DistributedNotificationCenter.default().addObserver(
+            forName: showPopoverNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let self, !self.popover.isShown {
+                    self.togglePopover()
+                }
+            }
+        }
+
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isScreenSuspended = true
+                    self?.syncAIReadout()
+                    self?.aiEngine.setPaused(true)
+                }
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isScreenSuspended = false
+                    self?.aiEngine.setPaused(false)
+                    self?.syncAIReadout()
+                }
+            }
+        )
+
+        Publishers.MergeMany([
+            aiEngine.$lastUpdated.map { _ in () }.eraseToAnyPublisher(),
+            aiEngine.$activeRunningSessions.map { _ in () }.eraseToAnyPublisher(),
+            aiEngine.$menuBarDisplayMode.map { _ in () }.eraseToAnyPublisher(),
+            aiEngine.$menuBarCostRange.map { _ in () }.eraseToAnyPublisher()
+        ])
+        .debounce(for: .milliseconds(40), scheduler: RunLoop.main)
+        .sink { [weak self] in
+            guard let self else { return }
+            self.syncAIReadout()
+            self.renderMenuBar(self.lastMenuBarReading)
+        }
+        .store(in: &cancellables)
+
+        monitor.$showMenuBarECG
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.syncAIReadout()
+                self.renderMenuBar(self.lastMenuBarReading)
+            }
+            .store(in: &cancellables)
+
+        monitor.onMenuBarUpdate = { [weak self] reading in
+            self?.lastMenuBarReading = reading
+            self?.renderMenuBar(reading)
+        }
+        monitor.onAppearanceChanged = { [weak self] mode in
+            self?.applyPopoverAppearance(mode)
+        }
+        monitor.onRequestClosePopover = { [weak self] in
+            self?.closePopover()
+        }
+
+        monitor.start()
+        syncAIReadout()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let obs = distributedObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers { nc.removeObserver(obs) }
+        workspaceObservers.removeAll()
+        waveTimer?.invalidate()
+        monitor.stop()
+        aiEngine.stopPolling()
+    }
+
+    private func applyPopoverAppearance(_ mode: AppearanceMode) {
+        switch mode {
+        case .system: popover?.appearance = nil
+        case .light: popover?.appearance = NSAppearance(named: .aqua)
+        case .dark: popover?.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+
+    // MARK: - Hybrid AI Menu Bar Readout (Native NSTextField when Idle, White-Wave Sweep when Running)
+
+    private func currentAIBadgeText() -> String {
+        switch aiEngine.menuBarDisplayMode {
+        case .iconOnly, .cost:
+            return AIFormatters.compactUSD(aiEngine.menuBarEstimatedCostUSD)
+        case .tokens:
+            return AIFormatters.compactTokens(aiEngine.menuBarTokens)
+        case .tps:
+            if let live = aiEngine.liveLatestTPS, !aiEngine.activeRunningSessions.isEmpty {
+                return "\(Int(round(live)))t/s"
+            }
+            return AIFormatters.compactUSD(aiEngine.menuBarEstimatedCostUSD)
+        }
+    }
+
+    private func syncAIReadout() {
+        guard let button = statusItem.button,
+              let container = aiContainer,
+              let aiLabel = aiTextField,
+              let runningImgView = aiRunningImageView else { return }
+
+        guard monitor.showMenuBarECG else {
+            container.isHidden = true
+            stopWaveAnimation()
+            return
+        }
+        container.isHidden = false
+
+        let badgeText = currentAIBadgeText()
+        if aiLabel.stringValue != badgeText {
+            aiLabel.stringValue = badgeText
+        }
+        let targetW = max(14.0, ceil(aiLabel.intrinsicContentSize.width - 0.5))
+        let widthChanged = abs((aiContainerWidth?.constant ?? 0) - targetW) > 0.4
+        if widthChanged {
+            aiContainerWidth?.constant = targetW
+        }
+
+        let runningSessions = aiEngine.activeRunningSessions
+        if !runningSessions.isEmpty && !isScreenSuspended {
+            let isDark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            var activeProviders: [AIProvider] = []
+            for s in runningSessions where !activeProviders.contains(s.provider) {
+                activeProviders.append(s.provider)
+            }
+            let providerKey = activeProviders.map(\.rawValue).joined(separator: "+")
+            let cacheKey = "\(badgeText)|\(Int(targetW * 2))|\(providerKey)|\(isDark)"
+            if runningFrameKey != cacheKey || runningFrames.isEmpty {
+                runningFrames = PulseECGIcon.renderRunningBadgeFrames(
+                    text: badgeText,
+                    width: targetW,
+                    height: 20.0,
+                    providers: activeProviders,
+                    isDark: isDark,
+                    frameCount: 24
+                )
+                runningFrameKey = cacheKey
+                lastFrameIndex = -1
+            }
+
+            aiLabel.isHidden = true
+            runningImgView.isHidden = false
+            applyCurrentWaveFrame()
+
+            let clampedTPS = max(10.0, min(180.0, aiEngine.liveLatestTPS ?? 45))
+            waveSpeed = 0.65 + (clampedTPS - 10.0) / 170.0 * 0.52
+
+            if waveTimer == nil {
+                let dt = 0.05
+                let t = Timer.scheduledTimer(withTimeInterval: dt, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.advanceWaveFrame(by: dt) }
+                }
+                t.tolerance = 0.014
+                waveTimer = t
+            }
+        } else {
+            stopWaveAnimation()
+        }
+
+        if widthChanged {
+            renderMenuBar(lastMenuBarReading)
+        }
+    }
+
+    private func applyCurrentWaveFrame() {
+        guard !runningFrames.isEmpty, let runningImgView = aiRunningImageView else { return }
+        let idx = min(runningFrames.count - 1, max(0, Int(wavePhase * Double(runningFrames.count))))
+        if idx != lastFrameIndex {
+            lastFrameIndex = idx
+            runningImgView.image = runningFrames[idx]
+        }
+    }
+
+    private func advanceWaveFrame(by dt: TimeInterval) {
+        guard !runningFrames.isEmpty else { return }
+        wavePhase = (wavePhase + dt * waveSpeed).truncatingRemainder(dividingBy: 1.0)
+        applyCurrentWaveFrame()
+    }
+
+    private func stopWaveAnimation() {
+        waveTimer?.invalidate()
+        waveTimer = nil
+        aiRunningImageView?.isHidden = true
+        aiRunningImageView?.image = nil
+        aiTextField?.isHidden = false
+        if !runningFrames.isEmpty {
+            runningFrames.removeAll(keepingCapacity: false)
+            runningFrameKey = ""
+            lastFrameIndex = -1
+        }
+    }
+
+    // MARK: - Combined Menu Bar Layout
+
+    private func renderMenuBar(_ reading: MenuBarReading) {
+        if let button = statusItem.button {
+            let isDark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if lastMenuBarIsDark != isDark {
+                lastMenuBarIsDark = isDark
+                syncAIReadout()
+            }
+        }
+        let activeSet = Set(reading.metrics)
+        let hasAIBlock = monitor.showMenuBarECG
+        var systemBlocks = 0
+
+        aiContainer?.isHidden = !hasAIBlock
+
+        if reading.showSparkline {
+            sparklineView?.isHidden = false
+            sparklineView?.values = reading.cpuSparkline
+            systemBlocks += 1
+        } else {
+            sparklineView?.isHidden = true
+        }
+
+        for metric in MenuBarMetric.allCases {
+            guard let slot = slots[metric] else { continue }
+            guard activeSet.contains(metric) else {
+                slot.stack.isHidden = true
+                continue
+            }
+
+            var top = ""
+            var bot = ""
+            var bucket = 0
+
+            switch metric {
+            case .cpu:
+                top = "\(reading.cpuPercent)%"
+                bot = "CPU"
+                bucket = reading.cpuPercent >= 80 ? 2 : (reading.cpuPercent >= 50 ? 1 : 0)
+            case .memory:
+                let memPct = reading.memoryPercent ?? 0
+                top = "\(memPct)%"
+                bot = "MEM"
+                bucket = memPct >= 88 ? 2 : (memPct >= 75 ? 1 : 0)
+            case .network:
+                top = "↓" + Formatters.compactMenuSpeed(reading.downloadBytesPerSec ?? 0)
+                bot = "↑" + Formatters.compactMenuSpeed(reading.uploadBytesPerSec ?? 0)
+                bucket = 0
+            case .power:
+                top = reading.systemWatts.map { String(format: "%.1fW", $0) } ?? "--W"
+                bot = reading.cpuCelsius.map { "\($0)°C" } ?? "--°C"
+                let temp = reading.cpuCelsius ?? 0
+                bucket = temp >= 82 ? 2 : (temp >= 65 ? 1 : 0)
+            case .battery:
+                if let bat = reading.batteryPercent {
+                    top = "\(bat)%"
+                    bot = reading.batteryCharging ? "⚡BAT" : "BAT"
+                    bucket = (!reading.batteryCharging && bat <= 20) ? 2 : ((!reading.batteryCharging && bat <= 35) ? 1 : 0)
+                } else {
+                    slot.stack.isHidden = true
+                    continue
+                }
+            }
+
+            slot.stack.isHidden = false
+            slot.topLabel.stringValue = top
+            slot.bottomLabel.stringValue = bot
+            slot.applyColorBucket(bucket)
+            systemBlocks += 1
+        }
+
+        let showDivider = hasAIBlock && systemBlocks > 0
+        dividerView?.isHidden = !showDivider
+        if showDivider, let container = aiContainer {
+            rootRowStack?.setCustomSpacing(6.5, after: container)
+            rootRowStack?.setCustomSpacing(6.5, after: dividerView)
+        }
+
+        rootRowStack?.layoutSubtreeIfNeeded()
+        let exactW = rootRowStack?.fittingSize.width ?? 36
+        let clamped = max(14, ceil(exactW - 8.0))
+        if abs(clamped - lastAppliedLength) >= 0.5 {
+            lastAppliedLength = clamped
+            statusItem.length = clamped
+        }
+    }
+
+    // MARK: - Popover & Idle Memory Reclamation
+
+    @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else {
+            togglePopover()
+            return
+        }
+        if event.type == .rightMouseUp {
+            showContextMenu()
+            return
+        }
+        togglePopover()
+    }
+
+    private func togglePopover() {
+        if popover.isShown {
+            closePopover()
+        } else if let button = statusItem.button {
+            idleTeardownWorkItem?.cancel()
+            idleTeardownWorkItem = nil
+            if hostingController == nil {
+                let hc = NSHostingController(rootView: PopoverView(monitor: monitor, aiEngine: aiEngine))
+                hostingController = hc
+                popover.contentViewController = hc
+            }
+            applyPopoverAppearance(monitor.appearanceMode)
+            monitor.setPopoverOpen(true)
+            aiEngine.setDashboardVisible(true)
+            aiEngine.refresh()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            NSApp.activate()
+        }
+    }
+
+    private func closePopover() {
+        popover.performClose(nil)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        FloatingTooltip.shared.hide()
+        monitor.setPopoverOpen(false)
+        aiEngine.setDashboardVisible(false)
+
+        idleTeardownWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.popover.isShown else { return }
+                self.popover.contentViewController = nil
+                self.hostingController = nil
+                self.monitor.releaseIdleDashboardMemory()
+                self.aiEngine.releaseIdleDashboardMemory()
+                malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+        idleTeardownWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+
+    // MARK: - Native Context Menu
+
+    private func showContextMenu() {
+        let menu = NSMenu()
+
+        let settingsItem = NSMenuItem(title: "菜单栏设置…", action: #selector(openMenuBarSettingsAction), keyEquivalent: "")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        menu.addItem(.separator())
+
+        let appMenu = NSMenu()
+        for mode in AppearanceMode.allCases {
+            let item = NSMenuItem(title: mode.title, action: #selector(selectAppearanceAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (monitor.appearanceMode == mode) ? .on : .off
+            appMenu.addItem(item)
+        }
+        let appParent = NSMenuItem(title: "外观主题", action: nil, keyEquivalent: "")
+        appParent.submenu = appMenu
+        menu.addItem(appParent)
+
+        let intMenu = NSMenu()
+        for opt in RefreshIntervalOption.allCases {
+            let item = NSMenuItem(title: opt.title, action: #selector(selectIntervalAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = opt.rawValue
+            item.state = (monitor.refreshInterval == opt) ? .on : .off
+            intMenu.addItem(item)
+        }
+        let intParent = NSMenuItem(title: "采样间隔", action: nil, keyEquivalent: "")
+        intParent.submenu = intMenu
+        menu.addItem(intParent)
+
+        let alertItem = NSMenuItem(title: "高负载与高温系统告警", action: #selector(toggleAlertsAction), keyEquivalent: "")
+        alertItem.target = self
+        alertItem.state = monitor.alertsEnabled ? .on : .off
+        menu.addItem(alertItem)
+
+        let loginItem = NSMenuItem(title: "登录时自动打开", action: #selector(toggleLaunchAtLoginAction), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = monitor.isLaunchAtLoginEnabled ? .on : .off
+        menu.addItem(loginItem)
+
+        menu.addItem(.separator())
+
+        let activityItem = NSMenuItem(title: "打开活动监视器", action: #selector(openActivityAction), keyEquivalent: "")
+        activityItem.target = self
+        menu.addItem(activityItem)
+
+        let quitItem = NSMenuItem(title: "退出 Pulse", action: #selector(quitAction), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func openMenuBarSettingsAction() {
+        monitor.isSettingsExpanded = true
+        if !popover.isShown { togglePopover() }
+    }
+
+    @objc private func toggleAlertsAction() { monitor.alertsEnabled.toggle() }
+    @objc private func toggleLaunchAtLoginAction() { monitor.toggleLaunchAtLogin() }
+    @objc private func openActivityAction() { monitor.openActivityMonitor() }
+    @objc private func quitAction() { NSApp.terminate(nil) }
+
+    @objc private func selectAppearanceAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = AppearanceMode(rawValue: raw) else { return }
+        monitor.appearanceMode = mode
+    }
+
+    @objc private func selectIntervalAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? Double, let opt = RefreshIntervalOption(rawValue: raw) else { return }
+        monitor.refreshInterval = opt
+    }
+}

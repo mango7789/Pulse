@@ -1,0 +1,73 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Pulse
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Universal Pulse.app
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_BUILD: ${{ github.run_number }}
+          BUILD_UNIVERSAL: "1"
+        run: |
+          chmod +x ./build_app.sh
+          ./build_app.sh
+          lipo -info Pulse.app/Contents/MacOS/Pulse
+
+      - name: Package ZIP and DMG
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist dmg_stage
+          ditto -c -k --keepParent Pulse.app "dist/Pulse-${VERSION}-universal.zip"
+          cp -R Pulse.app dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create \
+            -volname "Pulse ${VERSION}" \
+            -srcfolder dmg_stage \
+            -ov -format UDZO \
+            "dist/Pulse-${VERSION}-universal.dmg"
+          (cd dist && shasum -a 256 *.zip *.dmg > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Pulse ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            dist/Pulse-${{ steps.meta.outputs.version }}-universal.dmg
+            dist/Pulse-${{ steps.meta.outputs.version }}-universal.zip
+            dist/SHA256SUMS.txt

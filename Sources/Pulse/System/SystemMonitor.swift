@@ -1,0 +1,647 @@
+import AppKit
+import Combine
+import Darwin
+import Foundation
+import ServiceManagement
+
+/// Runs all low-level Mach / sysctl / IOKit / SMC / getifaddrs / libproc sampling on a dedicated serial utility queue.
+/// When the popover is closed, ONLY the minimal syscall(s) required by the selected `menuBarMetrics` run,
+/// with zero heap string building and zero background process/disk/bluetooth/GPU polling.
+private final class SamplingBackend: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.mango.syspulse.sampler", qos: .utility)
+    private let cpuCollector = CPUCollector()
+    private let gpuCollector = GPUCollector()
+    private let memoryCollector = MemoryCollector()
+    private let diskCollector = DiskCollector()
+    private let thermalCollector = ThermalCollector()
+    private let networkCollector = NetworkCollector()
+    private let batteryCollector = BatteryCollector()
+    private let processCollector = ProcessCollector()
+    private let bluetoothCollector = BluetoothCollector()
+    private let alertManager = AlertManager()
+
+    private var timer: DispatchSourceTimer?
+    private var isPopoverOpen = false
+    private var isProcessSamplingActive = false
+    private var isPaused = false
+    private var activeMetrics: [MenuBarMetric] = [.cpu]
+    private var showSparkline = false
+    private var alertsEnabled = false
+    private var intervalSeconds: Double = 2.0
+    private var lastSentReading: MenuBarReading? = nil
+    private var backgroundTickCount: UInt64 = 0
+    private var sparklineRing: [Double] = []
+    private let sparklineCapacity = 16
+
+    var onMenuBarUpdate: ((MenuBarReading) -> Void)?
+    var onDetailedSnapshot: ((DashboardSnapshot) -> Void)?
+
+    func configure(
+        metrics: [MenuBarMetric],
+        showSparkline: Bool,
+        alertsEnabled: Bool,
+        interval: Double
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let nextMetrics = metrics.isEmpty ? [.cpu] : metrics
+            let visualChanged = (self.activeMetrics != nextMetrics) || (self.showSparkline != showSparkline)
+            let intervalChanged = (abs(self.intervalSeconds - interval) > 0.05)
+            self.activeMetrics = nextMetrics
+            self.showSparkline = showSparkline
+            self.alertsEnabled = alertsEnabled
+            self.intervalSeconds = interval
+
+            if alertsEnabled {
+                self.alertManager.requestAuthorizationIfNeeded()
+            }
+
+            if visualChanged {
+                self.lastSentReading = nil
+                if self.activeMetrics.contains(.network) {
+                    _ = self.networkCollector.sampleRatesOnly()
+                }
+            }
+            if intervalChanged && !self.isPaused {
+                self.stopTimerLocked()
+                self.startTimerLocked()
+            }
+            if visualChanged && !self.isPaused {
+                self.tickLocked()
+            }
+        }
+    }
+
+    func invalidateVolumeCache() {
+        queue.async { [weak self] in
+            self?.diskCollector.invalidateVolumeCache()
+        }
+    }
+
+    func refreshPublicIPNow() {
+        queue.async { [weak self] in
+            self?.networkCollector.refreshPublicIPNow()
+        }
+    }
+
+    func setProcessSamplingActive(_ active: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.isProcessSamplingActive != active else { return }
+            self.isProcessSamplingActive = active
+            self.processCollector.resetBaseline()
+            if active && self.isPopoverOpen {
+                // Establish immediate baseline and sample delta 0.35s later for instant CPU ranking
+                _ = self.processCollector.sample(limit: 5)
+                self.queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self, self.isPopoverOpen, self.isProcessSamplingActive else { return }
+                    self.tickLocked()
+                }
+            }
+        }
+    }
+
+    func start(
+        metrics: [MenuBarMetric],
+        showSparkline: Bool,
+        alertsEnabled: Bool,
+        interval: Double
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.activeMetrics = metrics.isEmpty ? [.cpu] : metrics
+            self.showSparkline = showSparkline
+            self.alertsEnabled = alertsEnabled
+            self.intervalSeconds = interval
+            if alertsEnabled {
+                self.alertManager.requestAuthorizationIfNeeded()
+            }
+            if self.activeMetrics.contains(.cpu) || showSparkline {
+                _ = self.cpuCollector.sampleMenuBarOnly()
+            }
+            if self.activeMetrics.contains(.network) {
+                _ = self.networkCollector.sampleRatesOnly()
+            }
+            self.startTimerLocked()
+            self.queue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.tickLocked()
+            }
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopTimerLocked()
+        }
+    }
+
+    func setPopoverOpen(_ open: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.isPopoverOpen != open else { return }
+            self.isPopoverOpen = open
+            if open {
+                self.diskCollector.resetRateBaseline()
+                if !self.activeMetrics.contains(.network) {
+                    _ = self.networkCollector.sampleRatesOnly()
+                }
+                self.bluetoothCollector.invalidateCache()
+                self.tickLocked()
+            } else {
+                self.isProcessSamplingActive = false
+                self.processCollector.resetBaseline()
+            }
+        }
+    }
+
+    func setPaused(_ paused: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.isPaused != paused else { return }
+            self.isPaused = paused
+            if paused {
+                self.stopTimerLocked()
+            } else {
+                self.cpuCollector.resetAfterWake()
+                self.diskCollector.resetRateBaseline()
+                self.networkCollector.resetBaseline()
+                self.batteryCollector.invalidateCache()
+                self.processCollector.resetBaseline()
+                self.bluetoothCollector.invalidateCache()
+                self.startTimerLocked()
+            }
+        }
+    }
+
+    private func startTimerLocked() {
+        guard timer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        // Generous leeway (50% of interval) lets macOS coalesce timer wakeups with other system work
+        let leewayMs = max(300, Int(intervalSeconds * 500))
+        t.schedule(
+            deadline: .now() + intervalSeconds,
+            repeating: intervalSeconds,
+            leeway: .milliseconds(leewayMs)
+        )
+        t.setEventHandler { [weak self] in
+            self?.tickLocked()
+        }
+        t.resume()
+        timer = t
+    }
+
+    private func stopTimerLocked() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    private func appendSparkline(_ cpuPercent: Int) {
+        if sparklineRing.count >= sparklineCapacity {
+            sparklineRing.removeFirst()
+        }
+        sparklineRing.append(Double(min(100, max(0, cpuPercent))))
+    }
+
+    private func normalizeForDiff(_ r: MenuBarReading) -> MenuBarReading {
+        var norm = r
+        // Quantize floating rates/watts to display resolution so tiny noise never wakes main thread
+        if let d = r.downloadBytesPerSec {
+            norm.downloadBytesPerSec = (d / 1024.0).rounded() * 1024.0
+        }
+        if let u = r.uploadBytesPerSec {
+            norm.uploadBytesPerSec = (u / 1024.0).rounded() * 1024.0
+        }
+        if let w = r.systemWatts {
+            norm.systemWatts = (w * 10.0).rounded() / 10.0
+        }
+        return norm
+    }
+
+    private func tickLocked() {
+        guard !isPaused else { return }
+        if isPopoverOpen {
+            let cpuSnap = cpuCollector.sampleDetailed()
+            let gpuSnap = gpuCollector.sample()
+            let memSnap = memoryCollector.sample()
+            let diskSnap = diskCollector.sample()
+            let thermSnap = thermalCollector.sample()
+            let netSnap = networkCollector.sampleDetailed()
+            let batSnap = batteryCollector.sample()
+            let procSnap = isProcessSamplingActive ? processCollector.sample(limit: 5) : ProcessSnapshot()
+            let btDevices = bluetoothCollector.sample()
+            let up = Formatters.uptime()
+            let roundedCPU = min(100, max(0, Int(cpuSnap.totalPercent.rounded())))
+
+            if showSparkline {
+                appendSparkline(roundedCPU)
+            }
+
+            if alertsEnabled {
+                alertManager.evaluate(
+                    cpuPercent: roundedCPU,
+                    cpuCelsius: thermSnap.isAvailable ? thermSnap.cpuAvgCelsius : nil,
+                    memoryPressure: memSnap.pressure,
+                    batteryPercent: batSnap.isPresent ? batSnap.percent : nil,
+                    batteryPluggedIn: batSnap.isPluggedIn
+                )
+            }
+
+            let detail = DashboardSnapshot(
+                cpu: cpuSnap,
+                gpu: gpuSnap,
+                memory: memSnap,
+                disk: diskSnap,
+                thermal: thermSnap,
+                network: netSnap,
+                battery: batSnap,
+                processes: procSnap,
+                bluetoothDevices: btDevices,
+                uptimeText: up
+            )
+
+            let reading = normalizeForDiff(
+                MenuBarReading(
+                    metrics: activeMetrics,
+                    showSparkline: showSparkline,
+                    cpuSparkline: showSparkline ? sparklineRing : [],
+                    cpuPercent: roundedCPU,
+                    memoryPercent: activeMetrics.contains(.memory) ? Int(memSnap.usedPercent.rounded()) : nil,
+                    downloadBytesPerSec: activeMetrics.contains(.network) ? netSnap.downloadBytesPerSec : nil,
+                    uploadBytesPerSec: activeMetrics.contains(.network) ? netSnap.uploadBytesPerSec : nil,
+                    systemWatts: activeMetrics.contains(.power) ? thermSnap.systemWatts : nil,
+                    cpuCelsius: activeMetrics.contains(.power) && thermSnap.isAvailable ? Int(thermSnap.cpuAvgCelsius.rounded()) : nil,
+                    batteryPercent: activeMetrics.contains(.battery) && batSnap.isPresent ? batSnap.percent : nil,
+                    batteryCharging: activeMetrics.contains(.battery) ? batSnap.isCharging : false
+                )
+            )
+            let changed = (reading != lastSentReading)
+            if changed { lastSentReading = reading }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onDetailedSnapshot?(detail)
+                if changed {
+                    self.onMenuBarUpdate?(reading)
+                }
+            }
+        } else {
+            // Ultra-light background path: ZERO SwiftUI updates, ZERO unused syscalls, ZERO string allocations
+            backgroundTickCount &+= 1
+            let shouldCheckAlerts = alertsEnabled && (backgroundTickCount % 3 == 0)
+
+            let needCPU = activeMetrics.contains(.cpu) || showSparkline || shouldCheckAlerts
+            let roundedCPU = needCPU ? (cpuCollector.sampleMenuBarOnly() ?? 0) : 0
+            if showSparkline {
+                appendSparkline(roundedCPU)
+            }
+
+            var reading = MenuBarReading(
+                metrics: activeMetrics,
+                showSparkline: showSparkline,
+                cpuSparkline: showSparkline ? sparklineRing : [],
+                cpuPercent: roundedCPU
+            )
+
+            if activeMetrics.contains(.memory) {
+                reading.memoryPercent = memoryCollector.sampleMenuBarPercent()
+            }
+            if activeMetrics.contains(.network) {
+                let netRates = networkCollector.sampleRatesOnly()
+                reading.downloadBytesPerSec = netRates.download
+                reading.uploadBytesPerSec = netRates.upload
+            }
+
+            var sampledTemp: Double? = nil
+            if activeMetrics.contains(.power) || shouldCheckAlerts {
+                let pt = thermalCollector.sampleMenuBarPowerAndTemp()
+                if activeMetrics.contains(.power) {
+                    reading.systemWatts = pt.watts
+                    reading.cpuCelsius = pt.cpuCelsius
+                }
+                sampledTemp = pt.cpuCelsius.map(Double.init)
+            }
+
+            var sampledBat: (percent: Int, isCharging: Bool, isPluggedIn: Bool)? = nil
+            if activeMetrics.contains(.battery) || shouldCheckAlerts {
+                sampledBat = batteryCollector.sampleMenuBar()
+                if activeMetrics.contains(.battery) {
+                    reading.batteryPercent = sampledBat?.percent
+                    reading.batteryCharging = sampledBat?.isCharging ?? false
+                }
+            }
+
+            if shouldCheckAlerts {
+                let pressure = memoryCollector.samplePressureLevel()
+                alertManager.evaluate(
+                    cpuPercent: roundedCPU,
+                    cpuCelsius: sampledTemp,
+                    memoryPressure: pressure,
+                    batteryPercent: sampledBat?.percent,
+                    batteryPluggedIn: sampledBat?.isPluggedIn ?? true
+                )
+            }
+
+            let normalized = normalizeForDiff(reading)
+            guard normalized != lastSentReading else { return }
+            lastSentReading = normalized
+
+            DispatchQueue.main.async { [weak self] in
+                self?.onMenuBarUpdate?(normalized)
+            }
+        }
+    }
+}
+
+@MainActor
+final class SystemMonitor: ObservableObject {
+    private static let legacyModeDefaultsKey = "Pulse.menuBarMode"
+    private static let metricsDefaultsKey = "Pulse.menuBarMetrics"
+    private static let sparklineDefaultsKey = "Pulse.showMenuBarSparkline"
+    private static let ecgDefaultsKey = "Pulse.showMenuBarECG"
+    private static let alertsDefaultsKey = "Pulse.alertsEnabled"
+    private static let appearanceDefaultsKey = "Pulse.appearanceMode"
+    private static let activeTabDefaultsKey = "Pulse.activeTab"
+    private static let intervalDefaultsKey = "Pulse.refreshInterval"
+
+    /// Single coalesced @Published state so each sample emits only ONE Combine notification.
+    @Published private(set) var dashboard = DashboardSnapshot()
+    @Published var isSettingsExpanded: Bool = false
+    @Published var activeTab: Int { // 0: System, 1: Models
+        didSet {
+            guard oldValue != activeTab else { return }
+            UserDefaults.standard.set(activeTab, forKey: Self.activeTabDefaultsKey)
+            backend.setPopoverOpen(isPopoverCurrentlyOpen && activeTab == 0)
+        }
+    }
+
+    @Published var showMenuBarECG: Bool {
+        didSet {
+            UserDefaults.standard.set(showMenuBarECG, forKey: Self.ecgDefaultsKey)
+        }
+    }
+
+    @Published var menuBarMetrics: Set<MenuBarMetric> {
+        didSet {
+            if menuBarMetrics.isEmpty {
+                menuBarMetrics = [.cpu]
+                return
+            }
+            let ordered = orderedMenuBarMetrics
+            UserDefaults.standard.set(ordered.map(\.rawValue), forKey: Self.metricsDefaultsKey)
+            syncBackendConfig()
+        }
+    }
+
+    @Published var showMenuBarSparkline: Bool {
+        didSet {
+            UserDefaults.standard.set(showMenuBarSparkline, forKey: Self.sparklineDefaultsKey)
+            syncBackendConfig()
+        }
+    }
+
+    @Published var alertsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(alertsEnabled, forKey: Self.alertsDefaultsKey)
+            syncBackendConfig()
+        }
+    }
+
+    @Published var appearanceMode: AppearanceMode {
+        didSet {
+            UserDefaults.standard.set(appearanceMode.rawValue, forKey: Self.appearanceDefaultsKey)
+            onAppearanceChanged?(appearanceMode)
+        }
+    }
+
+    @Published var refreshInterval: RefreshIntervalOption {
+        didSet {
+            UserDefaults.standard.set(refreshInterval.rawValue, forKey: Self.intervalDefaultsKey)
+            syncBackendConfig()
+        }
+    }
+
+    var orderedMenuBarMetrics: [MenuBarMetric] {
+        let filtered = MenuBarMetric.allCases.filter { menuBarMetrics.contains($0) }
+        return filtered.isEmpty ? [.cpu] : filtered
+    }
+
+    let chipBrand: String = Formatters.chipBrand()
+
+    var onMenuBarUpdate: ((MenuBarReading) -> Void)?
+    var onAppearanceChanged: ((AppearanceMode) -> Void)?
+    var onRequestClosePopover: (() -> Void)?
+
+    private let backend = SamplingBackend()
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var activeProcessTabSources: Set<String> = []
+    private var isPopoverCurrentlyOpen: Bool = false
+
+    init() {
+        if let savedRaw = UserDefaults.standard.stringArray(forKey: Self.metricsDefaultsKey) {
+            let parsed = Set(savedRaw.compactMap(MenuBarMetric.init(rawValue:)))
+            self.menuBarMetrics = parsed.isEmpty ? [.cpu] : parsed
+        } else if let legacy = UserDefaults.standard.string(forKey: Self.legacyModeDefaultsKey) {
+            switch legacy {
+            case "cpu_mem": self.menuBarMetrics = [.cpu, .memory]
+            case "cpu_net": self.menuBarMetrics = [.cpu, .network]
+            case "cpu_pwr": self.menuBarMetrics = [.cpu, .power]
+            default: self.menuBarMetrics = [.cpu]
+            }
+        } else {
+            self.menuBarMetrics = [.cpu]
+        }
+
+        self.showMenuBarSparkline = UserDefaults.standard.bool(forKey: Self.sparklineDefaultsKey)
+        self.showMenuBarECG = UserDefaults.standard.object(forKey: Self.ecgDefaultsKey) as? Bool ?? true
+        self.alertsEnabled = UserDefaults.standard.bool(forKey: Self.alertsDefaultsKey)
+
+        let savedAppearance = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey)
+            .flatMap(AppearanceMode.init(rawValue:)) ?? .system
+        let savedIntervalRaw = UserDefaults.standard.double(forKey: Self.intervalDefaultsKey)
+        let savedInterval = RefreshIntervalOption(rawValue: savedIntervalRaw) ?? .normal
+
+        self.activeTab = UserDefaults.standard.integer(forKey: Self.activeTabDefaultsKey) == 1 ? 1 : 0
+        self.appearanceMode = savedAppearance
+        self.refreshInterval = savedInterval
+    }
+
+    private func syncBackendConfig() {
+        backend.configure(
+            metrics: orderedMenuBarMetrics,
+            showSparkline: showMenuBarSparkline,
+            alertsEnabled: alertsEnabled,
+            interval: refreshInterval.rawValue
+        )
+    }
+
+    func toggleMenuBarMetric(_ metric: MenuBarMetric) {
+        if menuBarMetrics.contains(metric) {
+            guard menuBarMetrics.count > 1 else { return }
+            menuBarMetrics.remove(metric)
+        } else {
+            menuBarMetrics.insert(metric)
+        }
+    }
+
+    func setProcessTabActive(source: String, active: Bool) {
+        if active {
+            activeProcessTabSources.insert(source)
+        } else {
+            activeProcessTabSources.remove(source)
+        }
+        backend.setProcessSamplingActive(!activeProcessTabSources.isEmpty)
+    }
+
+    func releaseIdleDashboardMemory() {
+        activeProcessTabSources.removeAll()
+        backend.setProcessSamplingActive(false)
+        dashboard = DashboardSnapshot()
+    }
+
+    func start() {
+        backend.onMenuBarUpdate = { [weak self] reading in
+            MainActor.assumeIsolated {
+                self?.onMenuBarUpdate?(reading)
+            }
+        }
+        backend.onDetailedSnapshot = { [weak self] detail in
+            MainActor.assumeIsolated {
+                self?.dashboard = detail
+            }
+        }
+
+        let nc = NSWorkspace.shared.notificationCenter
+        let pauseNames: [NSNotification.Name] = [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.willSleepNotification
+        ]
+        let resumeNames: [NSNotification.Name] = [
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.didWakeNotification
+        ]
+        let mountNames: [NSNotification.Name] = [
+            NSWorkspace.didMountNotification,
+            NSWorkspace.didUnmountNotification
+        ]
+
+        for name in pauseNames {
+            workspaceObservers.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [backend] _ in
+                    backend.setPaused(true)
+                }
+            )
+        }
+        for name in resumeNames {
+            workspaceObservers.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [backend] _ in
+                    backend.setPaused(false)
+                }
+            )
+        }
+        for name in mountNames {
+            workspaceObservers.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [backend] _ in
+                    backend.invalidateVolumeCache()
+                }
+            )
+        }
+
+        backend.start(
+            metrics: orderedMenuBarMetrics,
+            showSparkline: showMenuBarSparkline,
+            alertsEnabled: alertsEnabled,
+            interval: refreshInterval.rawValue
+        )
+    }
+
+    func stop() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            nc.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+        backend.stop()
+    }
+
+    func setPopoverOpen(_ open: Bool) {
+        isPopoverCurrentlyOpen = open
+        if !open {
+            activeProcessTabSources.removeAll()
+        }
+        backend.setPopoverOpen(open && activeTab == 0)
+    }
+
+    // MARK: - Interactive Utility Actions
+
+    func refreshPublicIP() {
+        backend.refreshPublicIPNow()
+    }
+
+    func ejectVolume(path: String) {
+        let url = URL(fileURLWithPath: path)
+        DispatchQueue.global(qos: .userInitiated).async { [backend] in
+            try? NSWorkspace.shared.unmountAndEjectDevice(at: url)
+            backend.invalidateVolumeCache()
+        }
+    }
+
+    // MARK: - Launch at Login (SMAppService)
+
+    var isLaunchAtLoginEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    func toggleLaunchAtLogin() {
+        do {
+            if isLaunchAtLoginEnabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            // Ignore when unbundled
+        }
+    }
+
+    // MARK: - System Shortcuts
+
+    func openStorageSettings() {
+        openSystemSettings([
+            "x-apple.systempreferences:com.apple.settings.Storage",
+            "x-apple.systempreferences:com.apple.preference.Storage"
+        ])
+    }
+
+    func openNetworkSettings() {
+        openSystemSettings([
+            "x-apple.systempreferences:com.apple.Network-Settings.extension",
+            "x-apple.systempreferences:com.apple.preference.network"
+        ])
+    }
+
+    func openBatterySettings() {
+        openSystemSettings([
+            "x-apple.systempreferences:com.apple.Battery-Settings.extension",
+            "x-apple.systempreferences:com.apple.preference.battery"
+        ])
+    }
+
+    func openBluetoothSettings() {
+        openSystemSettings([
+            "x-apple.systempreferences:com.apple.BluetoothSettings",
+            "x-apple.systempreferences:com.apple.preference.bluetooth"
+        ])
+    }
+
+    private func openSystemSettings(_ candidates: [String]) {
+        onRequestClosePopover?()
+        for raw in candidates {
+            if let url = URL(string: raw), NSWorkspace.shared.open(url) {
+                return
+            }
+        }
+    }
+
+    func openActivityMonitor() {
+        onRequestClosePopover?()
+        let appURL = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
+        NSWorkspace.shared.open(appURL)
+    }
+}
