@@ -771,7 +771,7 @@ struct AIDashboardView: View {
             AIToolbarIconButton(
                 systemName: "server.rack",
                 isActive: showServersPanel,
-                activeTint: theme.violet,
+                activeTint: theme.sky,
                 badgeCount: enabledServers,
                 hasError: hasSyncError,
                 tooltip: hasSyncError ? "远端服务器存在同步异常 · 点击查看" : "远端 SSH 服务器同步（已启用 \(enabledServers) 台）",
@@ -2030,17 +2030,33 @@ private struct AIToolbarIconButton: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 3.5)
                         .padding(.vertical, 0.5)
-                        .background(theme.violet, in: Capsule())
+                        .background(activeTint, in: Capsule())
                         .offset(x: 3, y: -2)
                 }
             }
         }
         .buttonStyle(PulsePressButtonStyle())
-        .onHover { hovering in
-            isHovered = hovering
-            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+        .onContinuousHover { phase in
+            switch phase {
+            case .active:
+                if !isHovered {
+                    isHovered = true
+                    NSCursor.pointingHand.push()
+                }
+                FloatingTooltip.shared.show(
+                    tooltip,
+                    ownerID: "ai.toolbar.ssh",
+                    isDark: theme.isDark,
+                    placement: .belowCursorCentered
+                )
+            case .ended:
+                if isHovered {
+                    isHovered = false
+                    NSCursor.pop()
+                }
+                FloatingTooltip.shared.hide(ownerID: "ai.toolbar.ssh")
+            }
         }
-        .help(tooltip)
     }
 }
 
@@ -2061,9 +2077,9 @@ private struct RemoteServersCard: View {
             HStack(spacing: 7) {
                 Image(systemName: "server.rack")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(theme.violet)
+                    .foregroundStyle(theme.sky)
                     .frame(width: 21, height: 21)
-                    .background(theme.violet.opacity(0.13), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(theme.sky.opacity(0.13), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text("远端 SSH 服务器同步")
@@ -2082,10 +2098,10 @@ private struct RemoteServersCard: View {
                         Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 9, weight: .semibold))
                         Text(anySyncing ? "同步中" : "立即同步").font(.system(size: 9.5, weight: .semibold))
                     }
-                    .foregroundStyle(theme.violet)
+                    .foregroundStyle(theme.sky)
                     .padding(.horizontal, 8.5)
                     .padding(.vertical, 4)
-                    .background(theme.violet.opacity(0.13), in: Capsule())
+                    .background(theme.sky.opacity(0.13), in: Capsule())
                 }
                 .buttonStyle(PulsePressButtonStyle())
 
@@ -2138,7 +2154,7 @@ private struct RemoteServersCard: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5.5)
-                        .background(theme.violet, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(theme.sky, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(PulsePressButtonStyle())
             }
@@ -2165,9 +2181,9 @@ private struct RemoteHostRow: View {
 
     private var statusColor: Color {
         if !status.enabled { return theme.text3 }
-        if status.isSyncing { return theme.violet }
+        if status.isSyncing { return theme.sky }
         if status.lastError != nil { return theme.rose }
-        return status.lastSyncAt != nil ? theme.emerald : theme.text3
+        return status.lastSyncAt != nil ? theme.sky : theme.text3
     }
 
     private var detailText: String {
@@ -2198,7 +2214,7 @@ private struct RemoteHostRow: View {
                     .truncationMode(.tail)
                 Spacer(minLength: 6)
                 ZStack(alignment: status.enabled ? .trailing : .leading) {
-                    Capsule().fill(status.enabled ? theme.emerald : theme.text3.opacity(0.32)).frame(width: 26, height: 15)
+                    Capsule().fill(status.enabled ? theme.sky : theme.text3.opacity(0.32)).frame(width: 26, height: 15)
                     Circle().fill(Color.white).frame(width: 11.5, height: 11.5).padding(.horizontal, 1.8)
                 }
             }
