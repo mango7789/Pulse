@@ -56,21 +56,77 @@ enum SessionActivityState: Equatable, Sendable {
 }
 
 struct RequestRecord: Sendable {
-    let provider: AIProvider
     let model: String
     let timestamp: Date
     let inputTokens: Int
     let cachedTokens: Int
     let outputTokens: Int
-    var tps: Double?
-    var requestCount: Int = 1
-    var isDetail = true
-    var measuredRequestCount: Int?
-    var billableCachedTokens: Int?
-    var lastMeasuredTPS: (date: Date, value: Double)?
+    var host: String?
+    var project: Project
+    private var billableCachedRaw: Int = -1
+    private var lastTPSEpoch: Double = 0
+    private var tpsRaw: Float
+    private var lastTPSValueRaw: Float = 0
+    private var requestCountRaw: Int32 = 1
+    private var measuredCountRaw: Int32 = 0
+    let provider: AIProvider
+    var isDetail: Bool = true
 
-    var host: String? = nil
-    var project = Project.unknown
+    init(
+        provider: AIProvider,
+        model: String,
+        timestamp: Date,
+        inputTokens: Int,
+        cachedTokens: Int,
+        outputTokens: Int,
+        tps: Double? = nil,
+        host: String? = nil,
+        project: Project = .unknown
+    ) {
+        self.provider = provider
+        self.model = model
+        self.timestamp = timestamp
+        self.inputTokens = inputTokens
+        self.cachedTokens = cachedTokens
+        self.outputTokens = outputTokens
+        self.tpsRaw = tps.map(Float.init) ?? -1
+        self.host = host
+        self.project = project
+    }
+
+    var tps: Double? {
+        get { tpsRaw >= 0 ? Double(tpsRaw) : nil }
+        set { tpsRaw = newValue.map(Float.init) ?? -1 }
+    }
+
+    var requestCount: Int {
+        get { Int(requestCountRaw) }
+        set { requestCountRaw = Int32(clamping: newValue) }
+    }
+
+    var measuredRequestCount: Int? {
+        get { measuredCountRaw > 0 ? Int(measuredCountRaw) : nil }
+        set { measuredCountRaw = Int32(clamping: newValue ?? 0) }
+    }
+
+    var billableCachedTokens: Int? {
+        get { billableCachedRaw >= 0 ? billableCachedRaw : nil }
+        set { billableCachedRaw = newValue ?? -1 }
+    }
+
+    var lastMeasuredTPS: (date: Date, value: Double)? {
+        get { lastTPSEpoch > 0 ? (Date(timeIntervalSince1970: lastTPSEpoch), Double(lastTPSValueRaw)) : nil }
+        set {
+            if let nv = newValue {
+                lastTPSEpoch = nv.date.timeIntervalSince1970
+                lastTPSValueRaw = Float(nv.value)
+            } else {
+                lastTPSEpoch = 0
+                lastTPSValueRaw = 0
+            }
+        }
+    }
+
     var projectName: String { project.projectName }
     var projectPath: String? { project.projectPath }
 
@@ -127,7 +183,6 @@ struct ActiveSession: Identifiable, Equatable, Sendable {
         }
         return state.label
     }
-    var cwd: String? { project.cwd }
     var projectName: String { project.projectName }
     var projectPath: String? { project.projectPath }
     let lastViewedAt: Date?

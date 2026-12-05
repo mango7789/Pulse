@@ -29,8 +29,7 @@ struct RemoteResult: Sendable {
 
 @MainActor
 final class RemoteSyncManager: ObservableObject {
-    private static let defaultHosts = ["30", "144"]
-    // The standalone --probe binary shares the app's preference domain.
+    private static let defaultHosts: [String] = []
     private let defaults: UserDefaults
     private var custom: [String]
     private var enabled: [String]
@@ -47,23 +46,7 @@ final class RemoteSyncManager: ObservableObject {
     var onUpdate: (() -> Void)?
 
     init(defaults: UserDefaults? = nil) {
-        let resolvedDefaults: UserDefaults
-        if let defaults {
-            resolvedDefaults = defaults
-        } else {
-            let std = UserDefaults.standard
-            // One-time migration from legacy TokenPulse preferences so Pulse is 100% standalone
-            if std.object(forKey: "remoteHosts") == nil,
-               let legacy = UserDefaults(suiteName: "com.mango.TokenPulse") {
-                if let legacyHosts = legacy.stringArray(forKey: "remoteHosts") {
-                    std.set(legacyHosts, forKey: "remoteHosts")
-                }
-                if let legacyCustom = legacy.stringArray(forKey: "customRemoteHosts") {
-                    std.set(legacyCustom, forKey: "customRemoteHosts")
-                }
-            }
-            resolvedDefaults = std
-        }
+        let resolvedDefaults = defaults ?? .standard
         self.defaults = resolvedDefaults
         let saved = resolvedDefaults.object(forKey: "remoteHosts") == nil
             ? Self.defaultHosts : resolvedDefaults.stringArray(forKey: "remoteHosts") ?? []
@@ -272,7 +255,9 @@ enum RemoteTransport {
             // Reserve a separate namespace for punctuation, including user@host and IPv6.
             safe = "_ssh_" + SHA256.hash(data: Data(host.utf8)).map { String(format: "%02x", $0) }.joined()
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/TokenPulse/remotes")
+        let baseCaches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches")
+        return baseCaches.appendingPathComponent("Pulse/remotes")
             .appendingPathComponent(safe).appendingPathComponent("snapshot.json.gz")
     }
 
@@ -314,7 +299,7 @@ enum RemoteTransport {
         let quotedZone = "'" + zone.replacingOccurrences(of: "'", with: "'\\''") + "'"
         ssh.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new",
                          "-o", "ClearAllForwardings=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
-                         host, "TOKENPULSE_REV=" + collectorRevision, "TOKENPULSE_TZ=" + quotedZone, "python3", "-"] + (etag.map { [$0] } ?? [])
+                         host, "PULSE_REV=" + collectorRevision, "PULSE_TZ=" + quotedZone, "python3", "-"] + (etag.map { [$0] } ?? [])
         let output = Pipe()
         ssh.standardInput = input
         ssh.standardOutput = output
@@ -342,10 +327,13 @@ enum RemoteTransport {
     }
 
     private static func decode(_ data: Data, host: String) throws -> RemoteResult? {
-        let decoder = JSONDecoder()
-        decoder.userInfo[RemotePayload.hostKey] = host
-        let payload = try decoder.decode(RemotePayload.self, from: inflateGzip(data))
-        return payload.result(bytes: data.count)
+        try autoreleasepool {
+            let decoder = JSONDecoder()
+            decoder.userInfo[RemotePayload.hostKey] = host
+            let inflated = try inflateGzip(data)
+            let payload = try decoder.decode(RemotePayload.self, from: inflated)
+            return payload.result(bytes: data.count)
+        }
     }
 
     private static func inflateGzip(_ data: Data) throws -> Data {
@@ -409,7 +397,16 @@ private enum RemotePayload: Decodable {
         let samples = try fields.decodeIfPresent([String: Int].self, forKey: .tpsCounts) ?? [:]
         let billed = try fields.decodeIfPresent([String: Int].self, forKey: .billableCache) ?? [:]
         let date = try Date(timeIntervalSince1970: fields.decode(Double.self, forKey: .ts))
-        let prefix = "remote:\(host):"
+        var internedStrings: [String: String] = [:]
+        func intern(_ s: String) -> String {
+            if s.utf8.count <= 15 { return s }
+            if let existing = internedStrings[s] { return existing }
+            internedStrings[s] = s
+            return s
+        }
+        let internedHost = intern(host)
+
+        let prefix = "remote:\(internedHost):"
         func provider(_ row: inout UnkeyedDecodingContainer) throws -> AIProvider {
             switch try row.decode(String.self) {
             case "G": return .gpt
@@ -418,20 +415,27 @@ private enum RemotePayload: Decodable {
             default: throw RemoteError("无效的远程数据来源")
             }
         }
+        var projectCache: [String: Project] = [:]
         func project(_ row: inout UnkeyedDecodingContainer) throws -> Project {
-            let path = try row.decodeIfPresent(String.self).map { "remote://\(host)" + ($0.hasPrefix("/") ? "" : "/") + $0 }
-            return try Project(cwd: nil, projectPath: path, customName: row.decode(String.self))
+            let rawPath = try row.decodeIfPresent(String.self)
+            let rawName = try row.decode(String.self)
+            let cacheKey = (rawPath ?? "") + "\u{1F}" + rawName
+            if let existing = projectCache[cacheKey] { return existing }
+            let path = rawPath.map { intern("remote://\(internedHost)" + ($0.hasPrefix("/") ? "" : "/") + $0) }
+            let proj = Project(projectPath: path, customName: intern(rawName))
+            projectCache[cacheKey] = proj
+            return proj
         }
 
         var requests = try fields.nestedUnkeyedContainer(forKey: .r)
         var records = [RequestRecord]()
-        records.reserveCapacity(requests.count ?? 0)
+        if let est = requests.count { records.reserveCapacity(est) }
         while !requests.isAtEnd {
             var r = try requests.nestedUnkeyedContainer()
             let id = try r.decode(String.self)
             let prov = try provider(&r)
             _ = try r.decode(String.self) // sourceApp
-            let model = try r.decode(String.self)
+            let model = intern(try r.decode(String.self))
             let timestamp = try Date(timeIntervalSince1970: r.decode(Double.self))
             let inputTokens = try r.decode(Int.self)
             let cachedTokens = try r.decode(Int.self)
@@ -441,7 +445,15 @@ private enum RemotePayload: Decodable {
             let tps = try r.decodeIfPresent(Double.self)
             _ = try r.decode(String.self) // sessionId
             _ = try r.decode(String.self) // sessionTitle
-            var record = try RequestRecord(
+            let proj = try project(&r)
+            if prov == .claude {
+                if version == 2 {
+                    _ = try r.decode(Int.self)
+                    _ = try r.decode(Int.self)
+                }
+                continue
+            }
+            var record = RequestRecord(
                 provider: prov,
                 model: model,
                 timestamp: timestamp,
@@ -449,8 +461,8 @@ private enum RemotePayload: Decodable {
                 cachedTokens: cachedTokens,
                 outputTokens: outputTokens,
                 tps: tps,
-                host: host,
-                project: project(&r)
+                host: internedHost,
+                project: proj
             )
             if version == 2 {
                 record.requestCount = try r.decode(Int.self)
@@ -482,21 +494,44 @@ private enum RemotePayload: Decodable {
         var sessions = [ActiveSession]()
         while !summaries.isAtEnd {
             var r = try summaries.nestedUnkeyedContainer()
-            let id = try prefix + r.decode(String.self)
+            let rawId = try r.decode(String.self)
             let source = try provider(&r)
-            let app = try r.decode(String.self), title = try r.decode(String.self), model = try r.decode(String.self)
-            let activity: SessionActivityState
-            switch try r.decode(String.self) {
-            case "running": activity = try .running(detail: r.decode(String.self))
-            case "needsAction": activity = try .needsAction(reason: r.decode(String.self))
-            case "stalled": activity = try .stalled(minutes: r.decode(Int.self))
-            case "idle": _ = try r.decode(String.self); activity = .idle
-            case "completed": _ = try r.decode(String.self); activity = .completed
-            default: throw RemoteError("无效的远程会话状态")
+            let app = try r.decode(String.self)
+            let title = try r.decode(String.self)
+            let model = try r.decode(String.self)
+            let stateKind = try r.decode(String.self)
+            if stateKind == "running" {
+                let detail = try r.decode(String.self)
+                let updatedAt = Date(timeIntervalSince1970: try r.decode(Double.self))
+                let totalTok = try r.decode(Int.self)
+                let latestTps = try r.decodeIfPresent(Double.self)
+                let proj = try project(&r)
+                if source != .claude {
+                    sessions.append(ActiveSession(
+                        id: prefix + rawId,
+                        provider: source,
+                        sourceApp: intern(app),
+                        title: title,
+                        model: intern(model),
+                        state: .running(detail: detail),
+                        updatedAt: updatedAt,
+                        totalTokens: totalTok,
+                        latestTPS: latestTps,
+                        project: proj,
+                        host: internedHost
+                    ))
+                }
+            } else {
+                if stateKind == "stalled" {
+                    _ = try r.decode(Int.self)
+                } else {
+                    _ = try r.decode(String.self)
+                }
+                _ = try r.decode(Double.self)
+                _ = try r.decode(Int.self)
+                _ = try r.decodeIfPresent(Double.self)
+                _ = try project(&r)
             }
-            sessions.append(try ActiveSession(id: id, provider: source, sourceApp: app, title: title, model: model,
-                state: activity, updatedAt: Date(timeIntervalSince1970: r.decode(Double.self)), totalTokens: r.decode(Int.self),
-                latestTPS: r.decodeIfPresent(Double.self), project: project(&r), host: host))
         }
         self = .snapshot(CollectorSnapshot(records: records, sessions: sessions), date, tag)
     }

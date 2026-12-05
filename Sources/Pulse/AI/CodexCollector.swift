@@ -216,7 +216,7 @@ final class CodexCollector: @unchecked Sendable {
             if let id = meta.payload.id { r.sessionId = id }
             let rawProj = Project.resolve(meta.payload.cwd)
             r.project = rawProj.projectPath != nil
-                ? Project(cwd: rawProj.cwd.map(intern), projectPath: rawProj.projectPath.map(intern), customName: rawProj.customName.map(intern))
+                ? Project(projectPath: rawProj.projectPath.map(intern), customName: rawProj.customName.map(intern))
                 : .unknown
             if let model = threadModels[r.sessionId], !model.isEmpty { r.currentModel = intern(model) }
 

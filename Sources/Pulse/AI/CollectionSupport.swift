@@ -1,8 +1,7 @@
 import Foundation
 import Darwin
 
-struct Project: Equatable, Sendable {
-    let cwd: String?
+struct Project: Equatable, Hashable, Sendable {
     let projectPath: String?
     let customName: String?
     var projectName: String {
@@ -10,13 +9,12 @@ struct Project: Equatable, Sendable {
         return projectPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "未归属"
     }
 
-    init(cwd: String?, projectPath: String?, customName: String? = nil) {
-        self.cwd = cwd
+    init(cwd: String? = nil, projectPath: String?, customName: String? = nil) {
         self.projectPath = projectPath
         self.customName = customName
     }
 
-    static let unknown = Project(cwd: nil, projectPath: nil)
+    static let unknown = Project(projectPath: nil)
 
     static func resolve(_ raw: String?) -> Project {
         guard let raw else { return .unknown }
@@ -26,11 +24,11 @@ struct Project: Equatable, Sendable {
         var dir = URL(fileURLWithPath: cwd).resolvingSymlinksInPath()
         while dir.path != "/" && !dir.path.isEmpty {
             if FileManager.default.fileExists(atPath: dir.appendingPathComponent(".git").path) {
-                return Project(cwd: cwd, projectPath: dir.path)
+                return Project(projectPath: dir.path)
             }
             dir.deleteLastPathComponent()
         }
-        return Project(cwd: cwd, projectPath: cwd)
+        return Project(projectPath: cwd)
     }
 }
 

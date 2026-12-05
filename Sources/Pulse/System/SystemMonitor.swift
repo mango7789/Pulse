@@ -8,7 +8,7 @@ import ServiceManagement
 /// When the popover is closed, ONLY the minimal syscall(s) required by the selected `menuBarMetrics` run,
 /// with zero heap string building and zero background process/disk/bluetooth/GPU polling.
 private final class SamplingBackend: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.mango.syspulse.sampler", qos: .utility)
+    private let queue = DispatchQueue(label: "app.pulse.sampler", qos: .utility)
     private let cpuCollector = CPUCollector()
     private let gpuCollector = GPUCollector()
     private let memoryCollector = MemoryCollector()

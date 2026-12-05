@@ -74,15 +74,15 @@ enum PulseECGIcon {
         }
     }
 
-    /// Pre-renders 2x Retina frames with saturated brand base digits + aurora & pure white slider + synchronized bar.
+    /// Pre-renders lightweight 2x Retina CGImage frames (zero NSImage/NSControl overhead) for CALayer.contents.
     static func renderRunningBadgeFrames(
         text: String,
         width: CGFloat,
         height: CGFloat = 20.0,
         providers: [AIProvider],
         isDark: Bool,
-        frameCount: Int = 24
-    ) -> [NSImage] {
+        frameCount: Int = 14
+    ) -> [CGImage] {
         let palette = wavePalette(for: providers, isDark: isDark)
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
         let textSize = (text as NSString).size(withAttributes: [.font: font])
@@ -126,7 +126,7 @@ enum PulseECGIcon {
         let barClip = CGPath(roundedRect: barRect, cornerWidth: barRadius, cornerHeight: barRadius, transform: nil)
         let railColor = palette.railTint.cgColor
 
-        var frames: [NSImage] = []
+        var frames: [CGImage] = []
         frames.reserveCapacity(frameCount)
 
         for i in 0..<frameCount {
@@ -146,7 +146,6 @@ enum PulseECGIcon {
                 bytesPerRow: 0,
                 bitsPerPixel: 0
             ) else {
-                frames.append(NSImage(size: size))
                 continue
             }
             rep.size = size
@@ -195,10 +194,9 @@ enum PulseECGIcon {
             }
             NSGraphicsContext.restoreGraphicsState()
 
-            let img = NSImage(size: size)
-            img.addRepresentation(rep)
-            img.isTemplate = false
-            frames.append(img)
+            if let cgImg = rep.cgImage {
+                frames.append(cgImg)
+            }
         }
 
         return frames

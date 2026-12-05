@@ -79,12 +79,12 @@ final class AlertManager: @unchecked Sendable {
 
         guard Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
-        content.title = "SysPulse · \(title)"
+        content.title = "Pulse · \(title)"
         content.body = body
         content.sound = .default
 
         let req = UNNotificationRequest(
-            identifier: "syspulse.\(key).\(Int(now))",
+            identifier: "pulse.\(key).\(Int(now))",
             content: content,
             trigger: nil
         )

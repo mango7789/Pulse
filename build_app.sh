@@ -170,7 +170,7 @@ cat > "${CONTENTS}/Info.plist" <<EOF
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.mango.Pulse</string>
+    <string>app.pulse.Pulse</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -187,8 +187,6 @@ cat > "${CONTENTS}/Info.plist" <<EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>定位并切换到所选 AI 会话的终端标签页或分屏。</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Pulse 用于读取已连接蓝牙外设的电池电量。</string>
 </dict>

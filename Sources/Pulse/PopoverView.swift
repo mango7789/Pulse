@@ -294,7 +294,7 @@ private struct HeaderBarSection: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            // Render the exact actual AppIcon of SysPulse.app so header icon matches Dock/Finder 1:1
+            // Render the exact actual AppIcon of Pulse.app so header icon matches Dock/Finder 1:1
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .interpolation(.high)

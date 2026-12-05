@@ -92,6 +92,10 @@ private struct AIDashboardComputed: Sendable {
         var tpsSum = 0.0
         var tpsCount = 0
 
+        struct ModelKey: Hashable {
+            let provider: AIProvider
+            let model: String
+        }
         struct ModelAcc {
             var provider: AIProvider
             var model: String
@@ -99,8 +103,13 @@ private struct AIDashboardComputed: Sendable {
             var costUSD: Double = 0
             var requests: Int = 0
         }
-        var modelMap: [String: ModelAcc] = [:]
+        var modelMap: [ModelKey: ModelAcc] = [:]
 
+        struct ProjectGroupKey: Hashable {
+            let base: String
+            let host: String?
+            let unassignedBucket: Int8
+        }
         struct ProjAcc {
             var name: String
             var host: String?
@@ -111,7 +120,18 @@ private struct AIDashboardComputed: Sendable {
             var daily: [Int]
         }
         let projStripDays = 18
-        var projMap: [String: ProjAcc] = [:]
+        var projMap: [ProjectGroupKey: ProjAcc] = [:]
+        var projMetaCache: [Project: (name: String, base: String, isUnassigned: Bool)] = [:]
+
+        let nowEpoch = now.timeIntervalSince1970
+        let todayStart = today.timeIntervalSince1970
+        @inline(__always) func dayDiffAndSlot(_ epoch: Double) -> (dayDiff: Int, slot: Int) {
+            let delta = epoch - todayStart
+            let dFloor = floor(delta / 86400.0)
+            let secInDay = delta - dFloor * 86400.0
+            let slot = min(5, max(0, Int(secInDay / 14400.0)))
+            return (Int(-dFloor), slot)
+        }
 
         for r in rangeRecords {
             out.inputTokens += r.inputTokens
@@ -133,53 +153,62 @@ private struct AIDashboardComputed: Sendable {
                 tpsCount += samples
             }
 
+            let epoch = r.timestamp.timeIntervalSince1970
+            let (dayDiff, _) = dayDiffAndSlot(epoch)
+
             if isHourlyTrend {
-                let hoursAgo = Int(floor(now.timeIntervalSince(r.timestamp) / 3600.0))
+                let hoursAgo = Int(floor((nowEpoch - epoch) / 3600.0))
                 if hoursAgo >= 0 && hoursAgo < bucketCount {
                     let idx = (bucketCount - 1) - hoursAgo
                     tReqs[idx] += Double(r.requestCount)
                     tToks[idx] += Double(r.totalTokens)
                     tCosts[idx] += charge.usd
                 }
-            } else {
-                let rDay = cal.startOfDay(for: r.timestamp)
-                let dayDiff = cal.dateComponents([.day], from: rDay, to: today).day ?? -1
-                if dayDiff >= 0 && dayDiff < bucketCount {
-                    let idx = (bucketCount - 1) - dayDiff
-                    tReqs[idx] += Double(r.requestCount)
-                    tToks[idx] += Double(r.totalTokens)
-                    tCosts[idx] += charge.usd
-                }
+            } else if dayDiff >= 0 && dayDiff < bucketCount {
+                let idx = (bucketCount - 1) - dayDiff
+                tReqs[idx] += Double(r.requestCount)
+                tToks[idx] += Double(r.totalTokens)
+                tCosts[idx] += charge.usd
             }
 
-            let mKey = "\(r.provider.rawValue)::\(r.model)"
+            let mKey = ModelKey(provider: r.provider, model: r.model)
             var mEntry = modelMap[mKey] ?? ModelAcc(provider: r.provider, model: r.model)
             mEntry.tokens += r.totalTokens
             mEntry.costUSD += charge.usd
             mEntry.requests += r.requestCount
             modelMap[mKey] = mEntry
 
-            let rawPath = r.projectPath ?? ""
-            let custom = rawPath.isEmpty ? nil : customNames[rawPath]
-            let rawName = (custom ?? r.projectName).trimmingCharacters(in: .whitespacesAndNewlines)
+            let meta: (name: String, base: String, isUnassigned: Bool)
+            if let cachedMeta = projMetaCache[r.project] {
+                meta = cachedMeta
+            } else {
+                let rawPath = r.projectPath ?? ""
+                let custom = rawPath.isEmpty ? nil : customNames[rawPath]
+                let rawName = (custom ?? r.projectName).trimmingCharacters(in: .whitespacesAndNewlines)
+                let unassigned = rawName.isEmpty || rawName == "未归类" || rawName == "未归属" || looksLikeUUIDOrHash(rawName)
+                let base = rawPath.isEmpty ? rawName : rawPath
+                let computedMeta = (rawName, base, unassigned)
+                projMetaCache[r.project] = computedMeta
+                meta = computedMeta
+            }
 
             let resolvedName: String
-            let groupKey: String
-            if rawName.isEmpty || rawName == "未归类" || rawName == "未归属" || looksLikeUUIDOrHash(rawName) {
+            let groupKey: ProjectGroupKey
+            if meta.isUnassigned {
                 switch r.provider {
                 case .gemini:
                     resolvedName = "独立对话"
-                    groupKey = "unassigned::gemini::\(r.host ?? "local")"
+                    groupKey = ProjectGroupKey(base: "", host: r.host, unassignedBucket: 1)
                 case .gpt:
                     resolvedName = "Codex 对话"
-                    groupKey = "unassigned::gpt::\(r.host ?? "local")"
+                    groupKey = ProjectGroupKey(base: "", host: r.host, unassignedBucket: 2)
                 case .claude:
                     resolvedName = "其他对话"
-                    groupKey = "unassigned::claude::\(r.host ?? "local")"
+                    groupKey = ProjectGroupKey(base: "", host: r.host, unassignedBucket: 3)
                 }
             } else {
-                resolvedName = rawName
-                groupKey = "\(rawPath.isEmpty ? rawName : rawPath)::\(r.host ?? "local")"
+                resolvedName = meta.name
+                groupKey = ProjectGroupKey(base: meta.base, host: r.host, unassignedBucket: 0)
             }
 
             var pEntry = projMap[groupKey] ?? ProjAcc(
@@ -195,15 +224,13 @@ private struct AIDashboardComputed: Sendable {
                 pEntry.geminiTokens += r.totalTokens
             }
 
-            let pDay = cal.startOfDay(for: r.timestamp)
-            let pDiff = cal.dateComponents([.day], from: pDay, to: today).day ?? -1
-            if pDiff >= 0 && pDiff < projStripDays {
-                pEntry.daily[(projStripDays - 1) - pDiff] += r.totalTokens
+            if dayDiff >= 0 && dayDiff < projStripDays {
+                pEntry.daily[(projStripDays - 1) - dayDiff] += r.totalTokens
             }
             projMap[groupKey] = pEntry
         }
 
-        let earliestDate = allProviderRecords.map(\.timestamp).min() ?? today
+        let earliestDate = allProviderRecords.last?.timestamp ?? (allProviderRecords.map(\.timestamp).min() ?? today)
         let earliestDay = cal.startOfDay(for: earliestDate)
         let rawSpan = (cal.dateComponents([.day], from: earliestDay, to: today).day ?? 0) + 1
         let heatmapDays = max(24, min(730, rawSpan))
@@ -221,12 +248,9 @@ private struct AIDashboardComputed: Sendable {
 
         var heatCalc = Pricing.Calculator()
         for r in allProviderRecords {
-            let rDay = cal.startOfDay(for: r.timestamp)
-            let dayDiff = cal.dateComponents([.day], from: rDay, to: today).day ?? -1
+            let (dayDiff, slot) = dayDiffAndSlot(r.timestamp.timeIntervalSince1970)
             guard dayDiff >= 0 && dayDiff < heatmapDays else { continue }
             let dayIdx = (heatmapDays - 1) - dayDiff
-            let hour = cal.component(.hour, from: r.timestamp)
-            let slot = min(5, max(0, hour / 4))
             let usd = heatCalc.charge(for: r).usd
 
             tokGrid[dayIdx][slot] += Double(r.totalTokens)
@@ -292,7 +316,7 @@ private struct AIDashboardComputed: Sendable {
                 }
                 if ordered.isEmpty { ordered = [dominant] }
                 return AIProjectUsageRow(
-                    id: key,
+                    id: "\(key.unassignedBucket)|\(key.host ?? "")|\(key.base)",
                     name: val.name,
                     host: val.host,
                     dominantProvider: dominant,
@@ -403,12 +427,14 @@ struct AIDashboardView: View {
 
         computeTask = Task {
             let result = await Task.detached(priority: .userInitiated) {
-                AIDashboardComputed.compute(
-                    rangeRecords: rangeRecords,
-                    allProviderRecords: providerRecords,
-                    timeRange: tRange,
-                    customNames: customNames
-                )
+                autoreleasepool {
+                    AIDashboardComputed.compute(
+                        rangeRecords: rangeRecords,
+                        allProviderRecords: providerRecords,
+                        timeRange: tRange,
+                        customNames: customNames
+                    )
+                }
             }.value
             guard !Task.isCancelled else { return }
             computed = result
@@ -739,7 +765,7 @@ struct AIDashboardView: View {
                     .frame(width: 78, height: 78)
 
                     ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 4) {
+                        LazyVStack(spacing: 4) {
                             ForEach(Array(sortedModels.enumerated()), id: \.element.id) { idx, m in
                                 let val = modelMetric == 0 ? Double(m.tokens) : m.costUSD
                                 let pct = min(100.0, val * 100.0 / totalMetricVal)
@@ -811,7 +837,7 @@ struct AIDashboardView: View {
             } else {
                 let sum = Double(max(1, data.totalTokens))
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 7) {
+                    LazyVStack(spacing: 7) {
                         ForEach(data.projects) { proj in
                             let pct = min(100.0, Double(proj.tokens) * 100.0 / sum)
                             let barColor = providerColor(proj.dominantProvider)
@@ -852,16 +878,11 @@ struct AIDashboardView: View {
                                         .foregroundStyle(theme.text2)
                                 }
 
-                                HStack(spacing: 1.5) {
-                                    let pMax = max(1, proj.dailyTokens.max() ?? 1)
-                                    ForEach(0..<proj.dailyTokens.count, id: \.self) { d in
-                                        let v = proj.dailyTokens[d]
-                                        let intensity = v > 0 ? max(0.24, min(1.0, Double(v) / Double(pMax))) : 0
-                                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                            .fill(intensity > 0 ? barColor.opacity(intensity) : theme.surface2)
-                                            .frame(maxWidth: .infinity, maxHeight: 5)
-                                    }
-                                }
+                                ProjectDailyStripCanvas(
+                                    dailyTokens: proj.dailyTokens,
+                                    barColor: barColor,
+                                    emptyColor: theme.surface2
+                                )
                                 .frame(height: 5)
                             }
                         }
@@ -1399,6 +1420,36 @@ private struct DonutChartView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 11)
+        }
+    }
+}
+
+// MARK: - Single-Canvas Daily Strip (1 View Instead of 18 Views Per Project Row)
+
+private struct ProjectDailyStripCanvas: View {
+    let dailyTokens: [Int]
+    let barColor: Color
+    let emptyColor: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let n = dailyTokens.count
+            guard n > 0, size.width > 4, size.height > 1 else { return }
+            let pMax = Double(max(1, dailyTokens.max() ?? 1))
+            let gap: CGFloat = 1.5
+            let cellW = max(1.0, (size.width - gap * CGFloat(n - 1)) / CGFloat(n))
+            for i in 0..<n {
+                let x = CGFloat(i) * (cellW + gap)
+                let rect = CGRect(x: x, y: 0, width: cellW, height: size.height)
+                let path = Path(roundedRect: rect, cornerRadius: 1.5, style: .continuous)
+                let v = dailyTokens[i]
+                if v > 0 {
+                    let intensity = max(0.24, min(1.0, Double(v) / pMax))
+                    ctx.fill(path, with: .color(barColor.opacity(intensity)))
+                } else {
+                    ctx.fill(path, with: .color(emptyColor))
+                }
+            }
         }
     }
 }

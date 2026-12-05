@@ -12,7 +12,7 @@ import datetime
 from pathlib import Path
 
 HOME = Path.home()
-CACHE = HOME / ".cache/tokenpulse/collector_cache_v1.json"
+CACHE = HOME / ".cache/pulse/collector_cache_v1.json"
 UNKNOWN = [None, "未归属"]
 NOW = time.time()
 files = {}
@@ -468,7 +468,7 @@ def fingerprint():
         paths.extend(sorted(transcripts.values()))
     for db in [codex_db] + [db for _, db, _ in agy_sources]:
         paths.extend((db, Path(str(db) + "-wal"), Path(str(db) + "-journal")))
-    digest = hashlib.sha256(compact([os.environ.get("TOKENPULSE_REV"), os.environ.get("TOKENPULSE_TZ")]))
+    digest = hashlib.sha256(compact([os.environ.get("PULSE_REV"), os.environ.get("PULSE_TZ")]))
     for path in paths:
         try:
             st = path.stat()
@@ -643,8 +643,8 @@ if dirty or not CACHE.exists() or files.keys() != cache["files"].keys() or datab
 # Parser state and its per-turn indices are no longer needed for bucketing.
 del cache, files, databases, threads
 sessions.sort(key=lambda s: (-s[7], s[0]))
-if os.environ.get("TOKENPULSE_TZ"):
-    os.environ["TZ"] = os.environ["TOKENPULSE_TZ"]
+if os.environ.get("PULSE_TZ"):
+    os.environ["TZ"] = os.environ["PULSE_TZ"]
     time.tzset()
 rows, samples, billed, latest = aggregate(records)
 del records

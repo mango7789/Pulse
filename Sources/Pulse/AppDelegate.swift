@@ -4,7 +4,7 @@ import Darwin
 import QuartzCore
 import SwiftUI
 
-private let showPopoverNotification = Notification.Name("com.mango.Pulse.ShowPopover")
+private let showPopoverNotification = Notification.Name("app.pulse.Pulse.ShowPopover")
 
 // MARK: - Lightweight CoreGraphics Mini Sparkline for Menu Bar
 
@@ -146,13 +146,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var aiContainer: NSView!
     private var aiContainerWidth: NSLayoutConstraint!
     private var aiTextField: NSTextField!
-    private var aiRunningImageView: NSImageView!
+    private var aiRunningLayerView: NSView!
     private var dividerView: MenuBarDividerView!
     private var sparklineView: MenuBarSparklineView!
     private var slots: [MenuBarMetric: MenuBarMetricSlot] = [:]
     private var rootRowStack: NSStackView!
 
-    private var popover: NSPopover!
+    private var popover: NSPopover?
     private var hostingController: NSHostingController<PopoverView>?
 
     private let monitor = SystemMonitor()
@@ -165,12 +165,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var idleTeardownWorkItem: DispatchWorkItem?
     private var cancellables = Set<AnyCancellable>()
 
-    // Pre-rendered running animation state (0 timers & 0 bitmaps when idle)
+    // Pre-rendered CGImage running animation state (zero AutoLayout passes, 0 timers & 0 bytes when idle)
     private var waveTimer: Timer?
     private var wavePhase: Double = 0
-    private var waveSpeed: Double = 0.74
+    private var waveSpeed: Double = 0.76
     private var runningFrameKey: String = ""
-    private var runningFrames: [NSImage] = []
+    private var runningFrames: [CGImage] = []
     private var lastFrameIndex: Int = -1
     private var lastMenuBarIsDark: Bool?
     private var isScreenSuspended: Bool = false
@@ -225,19 +225,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             ])
             self.aiTextField = aiLabel
 
-            let runningImgView = NSImageView(frame: NSRect(x: 0, y: 0, width: 38, height: 20))
-            runningImgView.imageScaling = .scaleNone
-            runningImgView.imageAlignment = .alignCenter
-            runningImgView.isHidden = true
-            runningImgView.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(runningImgView)
+            let runningLayerView = NSView(frame: NSRect(x: 0, y: 0, width: 38, height: 20))
+            runningLayerView.wantsLayer = true
+            runningLayerView.layer?.contentsGravity = .center
+            runningLayerView.layer?.contentsScale = 2.0
+            runningLayerView.isHidden = true
+            runningLayerView.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(runningLayerView)
             NSLayoutConstraint.activate([
-                runningImgView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                runningImgView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                runningImgView.topAnchor.constraint(equalTo: container.topAnchor),
-                runningImgView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+                runningLayerView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                runningLayerView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                runningLayerView.topAnchor.constraint(equalTo: container.topAnchor),
+                runningLayerView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
             ])
-            self.aiRunningImageView = runningImgView
+            self.aiRunningLayerView = runningLayerView
 
             let divider = MenuBarDividerView(frame: NSRect(x: 0, y: 0, width: 1.5, height: 14))
             divider.translatesAutoresizingMaskIntoConstraints = false
@@ -298,19 +299,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             statusItem.length = 48
         }
 
-        popover = NSPopover()
-        popover.behavior = .transient
-        popover.animates = false
-        popover.delegate = self
-        applyPopoverAppearance(monitor.appearanceMode)
-
         distributedObserver = DistributedNotificationCenter.default().addObserver(
             forName: showPopoverNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                if let self, !self.popover.isShown {
+                if let self, self.popover?.isShown != true {
                     self.togglePopover()
                 }
             }
@@ -413,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let button = statusItem.button,
               let container = aiContainer,
               let aiLabel = aiTextField,
-              let runningImgView = aiRunningImageView else { return }
+              let runningLayerView = aiRunningLayerView else { return }
 
         guard monitor.showMenuBarECG else {
             container.isHidden = true
@@ -448,25 +443,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     height: 20.0,
                     providers: activeProviders,
                     isDark: isDark,
-                    frameCount: 24
+                    frameCount: 14
                 )
                 runningFrameKey = cacheKey
                 lastFrameIndex = -1
             }
 
             aiLabel.isHidden = true
-            runningImgView.isHidden = false
+            runningLayerView.isHidden = false
             applyCurrentWaveFrame()
 
             let clampedTPS = max(10.0, min(180.0, aiEngine.liveLatestTPS ?? 45))
-            waveSpeed = 0.65 + (clampedTPS - 10.0) / 170.0 * 0.52
+            waveSpeed = 0.68 + (clampedTPS - 10.0) / 170.0 * 0.48
 
             if waveTimer == nil {
-                let dt = 0.05
+                let dt = 0.085
                 let t = Timer.scheduledTimer(withTimeInterval: dt, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated { self?.advanceWaveFrame(by: dt) }
                 }
-                t.tolerance = 0.014
+                t.tolerance = 0.025
                 waveTimer = t
             }
         } else {
@@ -479,11 +474,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func applyCurrentWaveFrame() {
-        guard !runningFrames.isEmpty, let runningImgView = aiRunningImageView else { return }
+        guard !runningFrames.isEmpty, let layer = aiRunningLayerView?.layer else { return }
         let idx = min(runningFrames.count - 1, max(0, Int(wavePhase * Double(runningFrames.count))))
         if idx != lastFrameIndex {
             lastFrameIndex = idx
-            runningImgView.image = runningFrames[idx]
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contents = runningFrames[idx]
+            CATransaction.commit()
         }
     }
 
@@ -496,8 +494,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func stopWaveAnimation() {
         waveTimer?.invalidate()
         waveTimer = nil
-        aiRunningImageView?.isHidden = true
-        aiRunningImageView?.image = nil
+        if let runningLayerView = aiRunningLayerView {
+            runningLayerView.isHidden = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            runningLayerView.layer?.contents = nil
+            CATransaction.commit()
+        }
         aiTextField?.isHidden = false
         if !runningFrames.isEmpty {
             runningFrames.removeAll(keepingCapacity: false)
@@ -609,27 +612,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func togglePopover() {
-        if popover.isShown {
+        if let pop = popover, pop.isShown {
             closePopover()
         } else if let button = statusItem.button {
             idleTeardownWorkItem?.cancel()
             idleTeardownWorkItem = nil
+            let pop: NSPopover
+            if let existing = popover {
+                pop = existing
+            } else {
+                let created = NSPopover()
+                created.behavior = .transient
+                created.animates = false
+                created.delegate = self
+                popover = created
+                pop = created
+            }
             if hostingController == nil {
                 let hc = NSHostingController(rootView: PopoverView(monitor: monitor, aiEngine: aiEngine))
                 hostingController = hc
-                popover.contentViewController = hc
+                pop.contentViewController = hc
             }
             applyPopoverAppearance(monitor.appearanceMode)
             monitor.setPopoverOpen(true)
             aiEngine.setDashboardVisible(true)
             aiEngine.refresh()
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate()
         }
     }
 
     private func closePopover() {
-        popover.performClose(nil)
+        popover?.performClose(nil)
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -640,8 +654,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         idleTeardownWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, !self.popover.isShown else { return }
-                self.popover.contentViewController = nil
+                guard let self, self.popover?.isShown != true else { return }
+                self.popover?.contentViewController = nil
+                self.popover = nil
                 self.hostingController = nil
                 self.monitor.releaseIdleDashboardMemory()
                 self.aiEngine.releaseIdleDashboardMemory()
@@ -649,7 +664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         idleTeardownWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
     // MARK: - Native Context Menu
@@ -714,7 +729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func openMenuBarSettingsAction() {
         monitor.isSettingsExpanded = true
-        if !popover.isShown { togglePopover() }
+        if popover?.isShown != true { togglePopover() }
     }
 
     @objc private func toggleAlertsAction() { monitor.alertsEnabled.toggle() }

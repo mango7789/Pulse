@@ -286,7 +286,7 @@ final class AntigravityCollector: @unchecked Sendable {
                     let bound = (ws.projectPath != nil ? ws : nil) ?? cfgFolder ?? folderByProjectId[r.projectId]
                     let cleanLabel = intern(cfg?.name ?? bound?.projectName ?? "独立对话")
                     let unifiedPath = intern(bound?.projectPath ?? "antigravity-project://\(r.projectId)")
-                    let proj = Project(cwd: bound?.cwd, projectPath: unifiedPath, customName: cleanLabel)
+                    let proj = Project(projectPath: unifiedPath, customName: cleanLabel)
                     if ws.projectPath == nil { resolvedByProjectKey[r.projectId] = proj }
                     resolvedProject = proj
                 }
@@ -307,9 +307,9 @@ final class AntigravityCollector: @unchecked Sendable {
         if raw.isEmpty { return .unknown }
         if let p = projects[raw] { return p }
         let uris = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String] ?? [raw]
-        let rawProj = uris.lazy.map(Project.resolve).first { $0.cwd != nil } ?? .unknown
+        let rawProj = uris.lazy.map(Project.resolve).first { $0.projectPath != nil } ?? .unknown
         let p = rawProj.projectPath != nil
-            ? Project(cwd: rawProj.cwd.map(intern), projectPath: rawProj.projectPath.map(intern), customName: rawProj.customName.map(intern))
+            ? Project(projectPath: rawProj.projectPath.map(intern), customName: rawProj.customName.map(intern))
             : .unknown
         if projects.count >= 512 { projects.removeAll(keepingCapacity: true) }
         projects[raw] = p
