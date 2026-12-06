@@ -10,6 +10,7 @@ struct PulseConfig: Codable, Equatable, Sendable {
         var showModel: Bool
         var metrics: [String]
         var showSparkline: Bool
+        var dividerStyle: String
         var aiDisplayMode: String
         var aiCostRange: String
 
@@ -17,12 +18,14 @@ struct PulseConfig: Codable, Equatable, Sendable {
             showModel: Bool = true,
             metrics: [String] = ["cpu"],
             showSparkline: Bool = false,
+            dividerStyle: String = "line",
             aiDisplayMode: String = "cost",
             aiCostRange: String = "7d"
         ) {
             self.showModel = showModel
             self.metrics = metrics
             self.showSparkline = showSparkline
+            self.dividerStyle = dividerStyle
             self.aiDisplayMode = aiDisplayMode
             self.aiCostRange = aiCostRange
         }
@@ -31,8 +34,9 @@ struct PulseConfig: Codable, Equatable, Sendable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.showModel = try c.decodeIfPresent(Bool.self, forKey: .showModel) ?? true
             let rawMetrics = try c.decodeIfPresent([String].self, forKey: .metrics) ?? ["cpu"]
-            self.metrics = rawMetrics.isEmpty ? ["cpu"] : rawMetrics
+            self.metrics = rawMetrics
             self.showSparkline = try c.decodeIfPresent(Bool.self, forKey: .showSparkline) ?? false
+            self.dividerStyle = try c.decodeIfPresent(String.self, forKey: .dividerStyle) ?? "line"
             self.aiDisplayMode = try c.decodeIfPresent(String.self, forKey: .aiDisplayMode) ?? "cost"
             self.aiCostRange = try c.decodeIfPresent(String.self, forKey: .aiCostRange) ?? "7d"
         }
@@ -43,17 +47,20 @@ struct PulseConfig: Codable, Equatable, Sendable {
         var refreshInterval: Double
         var alertsEnabled: Bool
         var globalHotKey: String
+        var autoCheckUpdates: Bool
 
         init(
             appearance: String = "system",
             refreshInterval: Double = 2.0,
             alertsEnabled: Bool = false,
-            globalHotKey: String = "opt_shift_p"
+            globalHotKey: String = "opt_shift_p",
+            autoCheckUpdates: Bool = true
         ) {
             self.appearance = appearance
             self.refreshInterval = refreshInterval
             self.alertsEnabled = alertsEnabled
             self.globalHotKey = globalHotKey
+            self.autoCheckUpdates = autoCheckUpdates
         }
 
         init(from decoder: Decoder) throws {
@@ -62,6 +69,7 @@ struct PulseConfig: Codable, Equatable, Sendable {
             self.refreshInterval = try c.decodeIfPresent(Double.self, forKey: .refreshInterval) ?? 2.0
             self.alertsEnabled = try c.decodeIfPresent(Bool.self, forKey: .alertsEnabled) ?? false
             self.globalHotKey = try c.decodeIfPresent(String.self, forKey: .globalHotKey) ?? "opt_shift_p"
+            self.autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         }
     }
 

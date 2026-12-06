@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Pulse"
-APP_VERSION="${APP_VERSION:-1.0.0}"
+DEFAULT_VERSION="$(git -C "${ROOT_DIR}" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
+APP_VERSION="${APP_VERSION:-${DEFAULT_VERSION:-1.0.0}}"
 APP_BUILD="${APP_BUILD:-1}"
 BUILD_UNIVERSAL="${BUILD_UNIVERSAL:-0}"
 APP_BUNDLE="${ROOT_DIR}/${APP_NAME}.app"

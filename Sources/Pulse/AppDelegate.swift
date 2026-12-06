@@ -60,39 +60,62 @@ private final class MenuBarSparklineView: NSView {
 // MARK: - Crisp Native Vertical Divider Between Model & System Menu Bar Sections
 
 private final class MenuBarDividerView: NSView {
+    var style: MenuBarDividerStyle = .line {
+        didSet {
+            guard oldValue != style else { return }
+            invalidateIntrinsicContentSize()
+            needsDisplay = true
+        }
+    }
+
     override var intrinsicContentSize: NSSize {
-        NSSize(width: 1.5, height: 14)
+        NSSize(width: style == .dot ? 3.0 : 1.5, height: 14)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard let cg = NSGraphicsContext.current?.cgContext else { return }
-        let barW: CGFloat = 0.85
-        let barH: CGFloat = 12.5
-        let rect = CGRect(
-            x: (bounds.width - barW) * 0.5,
-            y: (bounds.height - barH) * 0.5,
-            width: barW,
-            height: barH
-        )
-        let cs = CGColorSpaceCreateDeviceRGB()
-        let clear = NSColor.labelColor.withAlphaComponent(0.0).cgColor
-        let mid = NSColor.labelColor.withAlphaComponent(0.38).cgColor
-        let peak = NSColor.labelColor.withAlphaComponent(0.44).cgColor
-        let colors: [CGColor] = [clear, mid, peak, mid, clear]
-        let locs: [CGFloat] = [0.0, 0.30, 0.50, 0.70, 1.0]
-        guard let grad = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: locs) else { return }
+        switch style {
+        case .none:
+            return
+        case .dot:
+            let dotSize: CGFloat = 2.6
+            let rect = NSRect(
+                x: (bounds.width - dotSize) * 0.5,
+                y: (bounds.height - dotSize) * 0.5,
+                width: dotSize,
+                height: dotSize
+            )
+            NSColor.labelColor.withAlphaComponent(0.36).setFill()
+            NSBezierPath(ovalIn: rect).fill()
+        case .line:
+            guard let cg = NSGraphicsContext.current?.cgContext else { return }
+            let barW: CGFloat = 0.85
+            let barH: CGFloat = 12.5
+            let rect = CGRect(
+                x: (bounds.width - barW) * 0.5,
+                y: (bounds.height - barH) * 0.5,
+                width: barW,
+                height: barH
+            )
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let clear = NSColor.labelColor.withAlphaComponent(0.0).cgColor
+            let mid = NSColor.labelColor.withAlphaComponent(0.38).cgColor
+            let peak = NSColor.labelColor.withAlphaComponent(0.44).cgColor
+            let colors: [CGColor] = [clear, mid, peak, mid, clear]
+            let locs: [CGFloat] = [0.0, 0.30, 0.50, 0.70, 1.0]
+            guard let grad = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: locs) else { return }
 
-        cg.saveGState()
-        cg.addPath(CGPath(roundedRect: rect, cornerWidth: barW * 0.5, cornerHeight: barW * 0.5, transform: nil))
-        cg.clip()
-        cg.drawLinearGradient(
-            grad,
-            start: CGPoint(x: rect.midX, y: rect.minY),
-            end: CGPoint(x: rect.midX, y: rect.maxY),
-            options: []
-        )
-        cg.restoreGState()
+            cg.saveGState()
+            cg.addPath(CGPath(roundedRect: rect, cornerWidth: barW * 0.5, cornerHeight: barW * 0.5, transform: nil))
+            cg.clip()
+            cg.drawLinearGradient(
+                grad,
+                start: CGPoint(x: rect.midX, y: rect.minY),
+                end: CGPoint(x: rect.midX, y: rect.maxY),
+                options: []
+            )
+            cg.restoreGState()
+        }
     }
 }
 
@@ -176,11 +199,13 @@ private final class MenuBarMetricSlot {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
+    private var fallbackIconView: NSImageView!
     private var aiContainer: NSView!
     private var aiContainerWidth: NSLayoutConstraint!
     private var aiTextField: NSTextField!
     private var aiRunningLayerView: NSView!
     private var dividerView: MenuBarDividerView!
+    private var dividerWidthConstraint: NSLayoutConstraint!
     private var sparklineView: MenuBarSparklineView!
     private var slots: [MenuBarMetric: MenuBarMetricSlot] = [:]
     private var rootRowStack: NSStackView!
@@ -235,6 +260,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.title = ""
             button.image = nil
 
+            let fallbackImgView = NSImageView(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
+            let symbolCfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+            let symbolImg = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Pulse")?
+                .withSymbolConfiguration(symbolCfg)
+            symbolImg?.isTemplate = true
+            fallbackImgView.image = symbolImg
+            fallbackImgView.imageScaling = .scaleProportionallyDown
+            fallbackImgView.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                fallbackImgView.widthAnchor.constraint(equalToConstant: 18),
+                fallbackImgView.heightAnchor.constraint(equalToConstant: 18)
+            ])
+            fallbackImgView.isHidden = true
+            self.fallbackIconView = fallbackImgView
+
             let container = NSView(frame: NSRect(x: 0, y: 0, width: 38, height: 20))
             container.translatesAutoresizingMaskIntoConstraints = false
             let wConstraint = container.widthAnchor.constraint(equalToConstant: 38)
@@ -275,13 +315,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self.aiRunningLayerView = runningLayerView
 
             let divider = MenuBarDividerView(frame: NSRect(x: 0, y: 0, width: 1.5, height: 14))
+            divider.style = monitor.menuBarDividerStyle
             divider.translatesAutoresizingMaskIntoConstraints = false
+            let divW = divider.widthAnchor.constraint(equalToConstant: monitor.menuBarDividerStyle == .dot ? 3.0 : 1.5)
             NSLayoutConstraint.activate([
-                divider.widthAnchor.constraint(equalToConstant: 1.5),
+                divW,
                 divider.heightAnchor.constraint(equalToConstant: 14)
             ])
             divider.isHidden = true
             self.dividerView = divider
+            self.dividerWidthConstraint = divW
 
             let spark = MenuBarSparklineView(frame: NSRect(x: 0, y: 0, width: 22, height: 14))
             spark.translatesAutoresizingMaskIntoConstraints = false
@@ -306,7 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 .battery: batSlot
             ]
 
-            var orderedViews: [NSView] = [container, divider, spark]
+            var orderedViews: [NSView] = [fallbackImgView, container, divider, spark]
             for metric in MenuBarMetric.allCases {
                 if let slot = slots[metric] {
                     slot.stack.isHidden = !monitor.menuBarMetrics.contains(metric)
@@ -407,10 +450,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         monitor.onHotKeyPresetChanged = { [weak self] preset in
             self?.registerGlobalHotKey(preset)
         }
+        monitor.onDividerStyleChanged = { [weak self] _ in
+            guard let self else { return }
+            self.renderMenuBar(self.lastMenuBarReading)
+        }
 
         registerGlobalHotKey(monitor.hotKeyPreset)
         monitor.start()
         syncAIReadout()
+        UpdateChecker.shared.scheduleStartupCheckIfNeeded(autoCheckEnabled: monitor.autoCheckUpdates)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -633,17 +681,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             systemBlocks += 1
         }
 
-        let showDivider = hasAIBlock && systemBlocks > 0
+        let hasBothSides = hasAIBlock && systemBlocks > 0
+        let dividerStyle = monitor.menuBarDividerStyle
+        let showDivider = hasBothSides && dividerStyle != .none
+        dividerView?.style = dividerStyle
+        dividerWidthConstraint?.constant = (dividerStyle == .dot) ? 3.0 : 1.5
         dividerView?.isHidden = !showDivider
-        if showDivider, let container = aiContainer {
-            rootRowStack?.setCustomSpacing(4.0, after: container)
-            let rightGap: CGFloat = reading.showSparkline ? 4.0 : 3.5
-            rootRowStack?.setCustomSpacing(rightGap, after: dividerView)
+        if hasBothSides, let container = aiContainer {
+            if showDivider {
+                rootRowStack?.setCustomSpacing(4.0, after: container)
+                let rightGap: CGFloat = reading.showSparkline ? 4.0 : 3.5
+                rootRowStack?.setCustomSpacing(rightGap, after: dividerView)
+            } else {
+                let plainGap: CGFloat = reading.showSparkline ? 6.5 : 5.5
+                rootRowStack?.setCustomSpacing(plainGap, after: container)
+            }
         }
+
+        let showFallbackIcon = !hasAIBlock && systemBlocks == 0
+        fallbackIconView?.isHidden = !showFallbackIcon
 
         rootRowStack?.layoutSubtreeIfNeeded()
         let exactW = rootRowStack?.fittingSize.width ?? 36
-        let clamped = max(14, ceil(exactW - 10.0))
+        let clamped = showFallbackIcon ? max(22, ceil(exactW)) : max(14, ceil(exactW - 10.0))
         if abs(clamped - lastAppliedLength) >= 0.5 {
             lastAppliedLength = clamped
             statusItem.length = clamped
@@ -669,6 +729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             closePopover()
         } else if let button = statusItem.button {
             syncExternalConfigIfChanged()
+            UpdateChecker.shared.checkIfDue(autoCheckEnabled: monitor.autoCheckUpdates)
             idleTeardownWorkItem?.cancel()
             idleTeardownWorkItem = nil
             let pop: NSPopover
@@ -774,6 +835,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         activityItem.target = self
         menu.addItem(activityItem)
 
+        let updateTitle = UpdateChecker.shared.availableVersion.map { "发现新版本 v\($0) — 前往下载" } ?? "检查更新…"
+        let updateItem = NSMenuItem(title: updateTitle, action: #selector(checkUpdatesAction), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let configItem = NSMenuItem(title: "打开配置文件…", action: #selector(openConfigFileAction), keyEquivalent: "")
         configItem.target = self
         menu.addItem(configItem)
@@ -797,6 +863,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func openConfigFileAction() {
         PulseConfigStore.shared.openConfigFile()
+    }
+
+    @objc private func checkUpdatesAction() {
+        if UpdateChecker.shared.availableVersion != nil {
+            UpdateChecker.shared.openDownload()
+            return
+        }
+        UpdateChecker.shared.checkNow(manual: true)
+        monitor.isSettingsExpanded = true
+        if popover?.isShown != true { togglePopover() }
     }
 
     @objc private func openMenuBarSettingsAction() {

@@ -45,7 +45,7 @@ private final class SamplingBackend: @unchecked Sendable {
     ) {
         queue.async { [weak self] in
             guard let self else { return }
-            let nextMetrics = metrics.isEmpty ? [.cpu] : metrics
+            let nextMetrics = metrics
             let visualChanged = (self.activeMetrics != nextMetrics) || (self.showSparkline != showSparkline)
             let intervalChanged = (abs(self.intervalSeconds - interval) > 0.05)
             self.activeMetrics = nextMetrics
@@ -107,7 +107,7 @@ private final class SamplingBackend: @unchecked Sendable {
     ) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.activeMetrics = metrics.isEmpty ? [.cpu] : metrics
+            self.activeMetrics = metrics
             self.showSparkline = showSparkline
             self.alertsEnabled = alertsEnabled
             self.intervalSeconds = interval
@@ -384,10 +384,6 @@ final class SystemMonitor: ObservableObject {
 
     @Published var menuBarMetrics: Set<MenuBarMetric> {
         didSet {
-            if menuBarMetrics.isEmpty {
-                menuBarMetrics = [.cpu]
-                return
-            }
             let ordered = orderedMenuBarMetrics
             if !isApplyingExternalConfig {
                 PulseConfigStore.shared.update { $0.menuBar.metrics = ordered.map(\.rawValue) }
@@ -402,6 +398,16 @@ final class SystemMonitor: ObservableObject {
                 PulseConfigStore.shared.update { $0.menuBar.showSparkline = showMenuBarSparkline }
             }
             syncBackendConfig()
+        }
+    }
+
+    @Published var menuBarDividerStyle: MenuBarDividerStyle {
+        didSet {
+            guard oldValue != menuBarDividerStyle else { return }
+            if !isApplyingExternalConfig {
+                PulseConfigStore.shared.update { $0.menuBar.dividerStyle = menuBarDividerStyle.rawValue }
+            }
+            onDividerStyleChanged?(menuBarDividerStyle)
         }
     }
 
@@ -442,9 +448,20 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
+    @Published var autoCheckUpdates: Bool {
+        didSet {
+            guard oldValue != autoCheckUpdates else { return }
+            if !isApplyingExternalConfig {
+                PulseConfigStore.shared.update { $0.general.autoCheckUpdates = autoCheckUpdates }
+            }
+            if autoCheckUpdates {
+                UpdateChecker.shared.checkIfDue(autoCheckEnabled: true)
+            }
+        }
+    }
+
     var orderedMenuBarMetrics: [MenuBarMetric] {
-        let filtered = MenuBarMetric.allCases.filter { menuBarMetrics.contains($0) }
-        return filtered.isEmpty ? [.cpu] : filtered
+        MenuBarMetric.allCases.filter { menuBarMetrics.contains($0) }
     }
 
     let chipBrand: String = Formatters.chipBrand()
@@ -454,6 +471,7 @@ final class SystemMonitor: ObservableObject {
     var onRequestClosePopover: (() -> Void)?
     var onPopoverPinChanged: ((Bool) -> Void)?
     var onHotKeyPresetChanged: ((GlobalHotKeyPreset) -> Void)?
+    var onDividerStyleChanged: ((MenuBarDividerStyle) -> Void)?
 
     private let backend = SamplingBackend()
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -463,13 +481,15 @@ final class SystemMonitor: ObservableObject {
     init() {
         let cfg = PulseConfigStore.shared.config
         let parsedMetrics = Set(cfg.menuBar.metrics.compactMap(MenuBarMetric.init(rawValue:)))
-        self.menuBarMetrics = parsedMetrics.isEmpty ? [.cpu] : parsedMetrics
+        self.menuBarMetrics = parsedMetrics
         self.showMenuBarSparkline = cfg.menuBar.showSparkline
         self.showMenuBarECG = cfg.menuBar.showModel
+        self.menuBarDividerStyle = MenuBarDividerStyle(rawValue: cfg.menuBar.dividerStyle) ?? .line
         self.alertsEnabled = cfg.general.alertsEnabled
         self.appearanceMode = AppearanceMode(rawValue: cfg.general.appearance) ?? .system
         self.refreshInterval = RefreshIntervalOption(rawValue: cfg.general.refreshInterval) ?? .normal
         self.hotKeyPreset = GlobalHotKeyPreset(rawValue: cfg.general.globalHotKey) ?? .optionShiftP
+        self.autoCheckUpdates = cfg.general.autoCheckUpdates
         self.activeTab = UserDefaults.standard.integer(forKey: Self.activeTabDefaultsKey) == 1 ? 1 : 0
     }
 
@@ -478,10 +498,11 @@ final class SystemMonitor: ObservableObject {
         defer { isApplyingExternalConfig = false }
 
         let parsedMetrics = Set(cfg.menuBar.metrics.compactMap(MenuBarMetric.init(rawValue:)))
-        let nextMetrics: Set<MenuBarMetric> = parsedMetrics.isEmpty ? [.cpu] : parsedMetrics
-        if menuBarMetrics != nextMetrics { menuBarMetrics = nextMetrics }
+        if menuBarMetrics != parsedMetrics { menuBarMetrics = parsedMetrics }
         if showMenuBarSparkline != cfg.menuBar.showSparkline { showMenuBarSparkline = cfg.menuBar.showSparkline }
         if showMenuBarECG != cfg.menuBar.showModel { showMenuBarECG = cfg.menuBar.showModel }
+        let nextDivider = MenuBarDividerStyle(rawValue: cfg.menuBar.dividerStyle) ?? .line
+        if menuBarDividerStyle != nextDivider { menuBarDividerStyle = nextDivider }
         if alertsEnabled != cfg.general.alertsEnabled { alertsEnabled = cfg.general.alertsEnabled }
         let nextAppearance = AppearanceMode(rawValue: cfg.general.appearance) ?? .system
         if appearanceMode != nextAppearance { appearanceMode = nextAppearance }
@@ -489,6 +510,7 @@ final class SystemMonitor: ObservableObject {
         if refreshInterval != nextInterval { refreshInterval = nextInterval }
         let nextHotKey = GlobalHotKeyPreset(rawValue: cfg.general.globalHotKey) ?? .optionShiftP
         if hotKeyPreset != nextHotKey { hotKeyPreset = nextHotKey }
+        if autoCheckUpdates != cfg.general.autoCheckUpdates { autoCheckUpdates = cfg.general.autoCheckUpdates }
     }
 
     private func syncBackendConfig() {
@@ -502,7 +524,6 @@ final class SystemMonitor: ObservableObject {
 
     func toggleMenuBarMetric(_ metric: MenuBarMetric) {
         if menuBarMetrics.contains(metric) {
-            guard menuBarMetrics.count > 1 else { return }
             menuBarMetrics.remove(metric)
         } else {
             menuBarMetrics.insert(metric)

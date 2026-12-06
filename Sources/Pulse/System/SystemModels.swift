@@ -22,6 +22,22 @@ enum MenuBarMetric: String, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
+enum MenuBarDividerStyle: String, CaseIterable, Codable, Sendable, Identifiable {
+    case line = "line"
+    case dot = "dot"
+    case none = "none"
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .line: return "渐隐线"
+        case .dot: return "圆点"
+        case .none: return "无"
+        }
+    }
+}
+
 enum AppearanceMode: String, CaseIterable, Sendable {
     case system = "system"
     case light = "light"

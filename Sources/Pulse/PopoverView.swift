@@ -46,6 +46,7 @@ struct PulsePalette: Equatable {
     let text3: Color
     let emerald: Color
     let sky: Color
+    let indigo: Color
     let violet: Color
     let amber: Color
     let rose: Color
@@ -63,6 +64,7 @@ struct PulsePalette: Equatable {
         text3: Color(red: 0.580, green: 0.639, blue: 0.722),          // #94A3B8
         emerald: Color(red: 0.020, green: 0.588, blue: 0.412),        // #059669
         sky: Color(red: 0.008, green: 0.518, blue: 0.780),            // #0284C7
+        indigo: Color(red: 0.310, green: 0.275, blue: 0.898),         // #4F46E5
         violet: Color(red: 0.545, green: 0.361, blue: 0.965),         // #8B5CF6
         amber: Color(red: 0.851, green: 0.467, blue: 0.024),          // #D97706
         rose: Color(red: 0.882, green: 0.114, blue: 0.282)            // #E11D48
@@ -81,6 +83,7 @@ struct PulsePalette: Equatable {
         text3: Color(red: 0.435, green: 0.498, blue: 0.592),          // #6F7F97
         emerald: Color(red: 0.133, green: 0.773, blue: 0.545),        // #22C58B
         sky: Color(red: 0.220, green: 0.741, blue: 0.973),            // #38BDF8
+        indigo: Color(red: 0.506, green: 0.549, blue: 0.973),         // #818CF8
         violet: Color(red: 0.655, green: 0.545, blue: 0.980),         // #A78BFA
         amber: Color(red: 0.961, green: 0.620, blue: 0.043),          // #F59E0B
         rose: Color(red: 0.984, green: 0.369, blue: 0.475)            // #FB5E79
@@ -112,6 +115,7 @@ struct PulsePalette: Equatable {
 struct PopoverView: View {
     @ObservedObject var monitor: SystemMonitor
     @ObservedObject var aiEngine: MonitorEngine
+    @ObservedObject private var updateChecker = UpdateChecker.shared
     @Environment(\.colorScheme) private var envColorScheme
 
     private var effectiveScheme: ColorScheme {
@@ -142,6 +146,7 @@ struct PopoverView: View {
                 uptimeText: snap.uptimeText,
                 activeTab: $monitor.activeTab,
                 aiBadgeColor: aiBadgeColor,
+                availableUpdateVersion: updateChecker.availableVersion,
                 isPopoverPinned: monitor.isPopoverPinned,
                 isSettingsExpanded: monitor.isSettingsExpanded,
                 alertsEnabled: monitor.alertsEnabled,
@@ -286,6 +291,7 @@ private struct HeaderBarSection: View {
     let uptimeText: String
     @Binding var activeTab: Int
     let aiBadgeColor: Color?
+    let availableUpdateVersion: String?
     let isPopoverPinned: Bool
     let isSettingsExpanded: Bool
     let alertsEnabled: Bool
@@ -374,8 +380,11 @@ private struct HeaderBarSection: View {
             HeaderIconButton(
                 id: "hdr.settings",
                 systemName: isSettingsExpanded ? "chevron.up" : "slider.horizontal.3",
-                tooltip: isSettingsExpanded ? "收起设置" : "菜单栏设置",
+                tooltip: isSettingsExpanded
+                    ? "收起设置"
+                    : (availableUpdateVersion.map { "菜单栏设置（发现新版本 v\($0)）" } ?? "菜单栏设置"),
                 activeTint: isSettingsExpanded ? theme.sky : nil,
+                badgeColor: (!isSettingsExpanded && availableUpdateVersion != nil) ? theme.emerald : nil,
                 theme: theme,
                 action: onToggleSettings
             )
@@ -464,7 +473,7 @@ private struct CPUCardSection: View {
             HStack(alignment: .center, spacing: 4) {
                 Button(action: onOpenActivityMonitor) {
                     HStack(alignment: .firstTextBaseline, spacing: 3) {
-                        CardTitle(icon: "cpu", title: "CPU", tint: theme.sky, theme: theme)
+                        CardTitle(icon: "cpu", title: "CPU", tint: theme.indigo, theme: theme)
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(isCardHovered ? theme.sky : theme.text3)
@@ -779,7 +788,7 @@ private struct DiskCardSection: View {
         CardContainer(highlighted: isHovered, theme: theme) {
             Button(action: onOpenStorage) {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    CardTitle(icon: "internaldrive", title: "磁盘", tint: theme.emerald, theme: theme)
+                    CardTitle(icon: "internaldrive", title: "磁盘", tint: theme.amber, theme: theme)
                     Image(systemName: "arrow.up.right")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(isHovered ? theme.sky : theme.text3)
@@ -848,18 +857,46 @@ private struct DiskCardSection: View {
                     }
                 }
 
-                Rectangle().fill(theme.border).frame(height: 1)
+                Rectangle()
+                    .fill(theme.border)
+                    .frame(height: 1)
+                    .padding(.vertical, 2.5)
 
-                HStack {
-                    Label(Formatters.speed(disk.readBytesPerSec), systemImage: "arrow.down")
-                        .font(.system(size: 10, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(theme.sky)
-                    Spacer()
-                    Label(Formatters.speed(disk.writeBytesPerSec), systemImage: "arrow.up")
-                        .font(.system(size: 10, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(theme.emerald)
+                HStack(spacing: 6) {
+                    Text("I/O")
+                        .font(.system(size: 10))
+                        .foregroundStyle(theme.text2)
+                        .fixedSize()
+                    Spacer(minLength: 4)
+                    HStack(spacing: 8) {
+                        HStack(spacing: 3) {
+                            Text("读")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(theme.text3)
+                                .fixedSize()
+                            Text(Formatters.speed(disk.readBytesPerSec))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(theme.text)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.88)
+                                .frame(width: 58, alignment: .trailing)
+                        }
+
+                        HStack(spacing: 3) {
+                            Text("写")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(theme.text3)
+                                .fixedSize()
+                            Text(Formatters.speed(disk.writeBytesPerSec))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(theme.text)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.88)
+                                .frame(width: 58, alignment: .trailing)
+                        }
+                    }
                 }
             }
 
@@ -880,7 +917,7 @@ private struct ThermalCardSection: View {
     var body: some View {
         CardContainer(theme: theme) {
             HStack(alignment: .firstTextBaseline) {
-                CardTitle(icon: "thermometer.medium", title: "温度与功耗", tint: theme.sky, theme: theme)
+                CardTitle(icon: "thermometer.medium", title: "温度与功耗", tint: theme.rose, theme: theme)
                 Spacer()
                 if thermal.isAvailable {
                     Text(String(format: "%.1f°C", thermal.cpuAvgCelsius))
@@ -1105,8 +1142,10 @@ private struct NetworkCardSection: View {
                     Text(Formatters.speed(displayedDown))
                         .font(.system(size: 12.5, weight: .bold, design: .rounded))
                         .monospacedDigit()
+                        .lineLimit(1)
                 }
                 .foregroundStyle(theme.sky)
+                .frame(minWidth: 76, alignment: .leading)
 
                 HStack(spacing: 2.5) {
                     Text("↑")
@@ -1115,7 +1154,7 @@ private struct NetworkCardSection: View {
                         .font(.system(size: 12.5, weight: .bold, design: .rounded))
                         .monospacedDigit()
                 }
-                .foregroundStyle(theme.emerald)
+                .foregroundStyle(theme.violet)
 
                 Spacer(minLength: 0)
             }
@@ -1127,26 +1166,7 @@ private struct NetworkCardSection: View {
                 hoveredIndex: $hoveredSampleIndex,
                 theme: theme
             )
-            .frame(height: network.wifiRSSI != nil ? 42 : 56)
-
-            if let rssi = network.wifiRSSI {
-                HStack(spacing: 4) {
-                    Image(systemName: "wifi")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(rssi >= -65 ? theme.emerald : (rssi >= -78 ? theme.amber : theme.rose))
-                    Text("\(rssi) dBm")
-                        .font(.system(size: 9))
-                        .monospacedDigit()
-                        .foregroundStyle(theme.text3)
-                    Spacer(minLength: 2)
-                    if let tx = network.wifiTxRateMbps, tx > 0 {
-                        Text(String(format: "%.0f Mbps", tx))
-                            .font(.system(size: 9))
-                            .monospacedDigit()
-                            .foregroundStyle(theme.text3)
-                    }
-                }
-            }
+            .frame(height: 56)
 
             Spacer(minLength: 0)
         }
@@ -1271,7 +1291,7 @@ private struct BatteryCardSection: View {
     }
 
     private var symbolName: String {
-        if battery.isCharging { return "battery.100percent.bolt" }
+        if battery.isCharging || battery.isPluggedIn { return "battery.100percent.bolt" }
         if battery.percent >= 85 { return "battery.100percent" }
         if battery.percent >= 45 { return "battery.50percent" }
         return "battery.25percent"
@@ -1619,7 +1639,7 @@ private struct InteractiveNetworkChart: View {
                             .position(x: x, y: yDown)
 
                         Circle()
-                            .fill(theme.emerald)
+                            .fill(theme.violet)
                             .overlay(Circle().stroke(theme.surface, lineWidth: 1.1))
                             .frame(width: 5.0, height: 5.0)
                             .position(x: x, y: yUp)
@@ -1715,7 +1735,7 @@ private struct StaticNetworkSparkline: View, Equatable {
 
             ctx.fill(downArea, with: .color(theme.sky.opacity(0.20)))
             ctx.stroke(downLine, with: .color(theme.sky), style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
-            ctx.stroke(upLine, with: .color(theme.emerald.opacity(0.92)), style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round))
+            ctx.stroke(upLine, with: .color(theme.violet.opacity(0.92)), style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round))
         }
         .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
     }
@@ -1728,6 +1748,7 @@ private struct HeaderIconButton: View {
     let systemName: String
     let tooltip: String
     let activeTint: Color?
+    var badgeColor: Color? = nil
     let theme: PulsePalette
     let action: () -> Void
     @State private var isHovered = false
@@ -1756,6 +1777,14 @@ private struct HeaderIconButton: View {
                         : (isHovered ? theme.surface2 : Color.clear),
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
+                .overlay(alignment: .topTrailing) {
+                    if let badgeColor {
+                        Circle()
+                            .fill(badgeColor)
+                            .frame(width: 5.5, height: 5.5)
+                            .offset(x: -2.5, y: 2.5)
+                    }
+                }
         }
         .buttonStyle(.plain)
         .onContinuousHover { phase in
@@ -2192,6 +2221,7 @@ private struct CompactTrendSparkline: View {
 private struct MenuBarSettingsStrip: View {
     @ObservedObject var monitor: SystemMonitor
     @ObservedObject var aiEngine: MonitorEngine
+    @ObservedObject private var updateChecker = UpdateChecker.shared
     let theme: PulsePalette
     @State private var launchAtLogin: Bool = false
 
@@ -2213,15 +2243,32 @@ private struct MenuBarSettingsStrip: View {
         }
     }
 
+    private var hasBothMenuBarSides: Bool {
+        monitor.showMenuBarECG && (!monitor.menuBarMetrics.isEmpty || monitor.showMenuBarSparkline)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            hardwareRow
-            aiReadoutRow
-            samplingRow
-            hotKeyRow
+        VStack(alignment: .leading, spacing: 7) {
+            systemMetricsRow
+            modelReadoutRow
+            dividerStyleRow
+
+            Rectangle()
+                .fill(theme.border)
+                .frame(height: 1)
+                .padding(.vertical, 1)
+
+            samplingAndHotKeyRow
+
+            Rectangle()
+                .fill(theme.border)
+                .frame(height: 1)
+                .padding(.vertical, 1)
+
+            updateRow
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
         .background(theme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -2232,35 +2279,20 @@ private struct MenuBarSettingsStrip: View {
         }
     }
 
-    private var hardwareRow: some View {
+    private func rowTitle(_ title: String, fixedWidth: CGFloat? = 38) -> some View {
+        Text(title)
+            .font(.system(size: 10.5, weight: .bold))
+            .foregroundStyle(theme.text)
+            .frame(width: fixedWidth, alignment: .leading)
+    }
+
+    private var systemMetricsRow: some View {
         HStack(spacing: 5) {
-            Text("菜单栏")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(theme.text2)
-                .frame(width: 36, alignment: .leading)
+            rowTitle("系统")
 
             HStack(spacing: 4) {
-                let ecgOn = monitor.showMenuBarECG
-                Button(action: { monitor.showMenuBarECG.toggle() }) {
-                    HStack(spacing: 2.5) {
-                        if ecgOn {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 7.5, weight: .bold))
-                        }
-                        Text("模型")
-                            .font(.system(size: 9.5, weight: ecgOn ? .semibold : .medium))
-                    }
-                    .foregroundStyle(ecgOn ? theme.sky : theme.text2)
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 3)
-                    .background(ecgOn ? theme.sky.opacity(0.14) : theme.surface2, in: Capsule())
-                    .overlay(Capsule().strokeBorder(ecgOn ? theme.sky.opacity(0.42) : Color.clear, lineWidth: 0.8))
-                }
-                .buttonStyle(PulsePressButtonStyle())
-
                 ForEach(MenuBarMetric.allCases) { metric in
                     let isOn = monitor.menuBarMetrics.contains(metric)
-                    let isOnlyOne = isOn && monitor.menuBarMetrics.count == 1 && !monitor.showMenuBarECG
                     Button(action: { monitor.toggleMenuBarMetric(metric) }) {
                         HStack(spacing: 2.5) {
                             if isOn {
@@ -2277,7 +2309,6 @@ private struct MenuBarSettingsStrip: View {
                         .overlay(Capsule().strokeBorder(isOn ? theme.sky.opacity(0.42) : Color.clear, lineWidth: 0.8))
                     }
                     .buttonStyle(PulsePressButtonStyle())
-                    .opacity(isOnlyOne ? 0.78 : 1.0)
                 }
 
                 let sparkOn = monitor.showMenuBarSparkline
@@ -2302,45 +2333,89 @@ private struct MenuBarSettingsStrip: View {
         }
     }
 
-    private var aiReadoutRow: some View {
+    private var modelReadoutRow: some View {
         HStack(spacing: 5) {
-            Text("统计")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(theme.text2)
-                .frame(width: 36, alignment: .leading)
+            rowTitle("模型")
+
+            let ecgOn = monitor.showMenuBarECG
+            Button(action: { monitor.showMenuBarECG.toggle() }) {
+                HStack(spacing: 2.5) {
+                    if ecgOn {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 7.5, weight: .bold))
+                    }
+                    Text("显示")
+                        .font(.system(size: 9.5, weight: ecgOn ? .semibold : .medium))
+                }
+                .foregroundStyle(ecgOn ? theme.sky : theme.text2)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(ecgOn ? theme.sky.opacity(0.14) : theme.surface2, in: Capsule())
+                .overlay(Capsule().strokeBorder(ecgOn ? theme.sky.opacity(0.42) : Color.clear, lineWidth: 0.8))
+            }
+            .buttonStyle(PulsePressButtonStyle())
 
             HStack(spacing: 2) {
-                PulseSegmentButton(title: "金额", isActive: aiEngine.menuBarDisplayMode == .cost || aiEngine.menuBarDisplayMode == .iconOnly, accent: theme.sky, theme: theme, horizontalPadding: 7.5, verticalPadding: 2.5, fontSize: 9.5) {
+                PulseSegmentButton(title: "金额", isActive: aiEngine.menuBarDisplayMode == .cost || aiEngine.menuBarDisplayMode == .iconOnly, accent: theme.sky, theme: theme, horizontalPadding: 7, verticalPadding: 2.5, fontSize: 9.5) {
                     aiEngine.menuBarDisplayMode = .cost
                 }
-                PulseSegmentButton(title: "Token", isActive: aiEngine.menuBarDisplayMode == .tokens, accent: theme.sky, theme: theme, horizontalPadding: 7.5, verticalPadding: 2.5, fontSize: 9.5) {
+                PulseSegmentButton(title: "Token", isActive: aiEngine.menuBarDisplayMode == .tokens, accent: theme.sky, theme: theme, horizontalPadding: 7, verticalPadding: 2.5, fontSize: 9.5) {
                     aiEngine.menuBarDisplayMode = .tokens
                 }
             }
             .padding(2)
             .background(theme.surface2, in: Capsule())
+            .opacity(ecgOn ? 1.0 : 0.42)
+            .allowsHitTesting(ecgOn)
 
-            Spacer(minLength: 2)
             HStack(spacing: 1.5) {
                 ForEach(MenuBarCostRange.allCases) { r in
                     let label: String = (r == .sevenDays ? "7d" : (r == .thirtyDays ? "30d" : "全部"))
-                    PulseSegmentButton(title: label, isActive: aiEngine.menuBarCostRange == r, accent: theme.sky, theme: theme, horizontalPadding: 6, verticalPadding: 2.5, fontSize: 9) {
+                    PulseSegmentButton(title: label, isActive: aiEngine.menuBarCostRange == r, accent: theme.sky, theme: theme, horizontalPadding: 6.5, verticalPadding: 2.5, fontSize: 9.5) {
                         aiEngine.menuBarCostRange = r
                     }
                 }
             }
             .padding(2)
             .background(theme.surface2, in: Capsule())
+            .opacity(ecgOn ? 1.0 : 0.42)
+            .allowsHitTesting(ecgOn)
+
             Spacer(minLength: 0)
         }
     }
 
-    private var samplingRow: some View {
+    private var dividerStyleRow: some View {
         HStack(spacing: 5) {
-            Text("采样")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(theme.text2)
-                .frame(width: 36, alignment: .leading)
+            rowTitle("分隔")
+
+            HStack(spacing: 1.5) {
+                ForEach(MenuBarDividerStyle.allCases) { style in
+                    PulseSegmentButton(
+                        title: style.shortTitle,
+                        isActive: monitor.menuBarDividerStyle == style,
+                        accent: theme.sky,
+                        theme: theme,
+                        horizontalPadding: 7,
+                        verticalPadding: 2.5,
+                        fontSize: 9.5
+                    ) {
+                        monitor.menuBarDividerStyle = style
+                    }
+                }
+            }
+            .padding(2)
+            .background(theme.surface2, in: Capsule())
+            .opacity(hasBothMenuBarSides ? 1.0 : 0.45)
+            .allowsHitTesting(hasBothMenuBarSides)
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var samplingAndHotKeyRow: some View {
+        HStack(spacing: 5) {
+            rowTitle("采样")
 
             HStack(spacing: 2) {
                 ForEach(RefreshIntervalOption.allCases, id: \.rawValue) { opt in
@@ -2360,33 +2435,9 @@ private struct MenuBarSettingsStrip: View {
             .padding(2)
             .background(theme.surface2, in: Capsule())
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            Button(action: {
-                monitor.toggleLaunchAtLogin()
-                launchAtLogin = monitor.isLaunchAtLoginEnabled
-            }) {
-                HStack(spacing: 3) {
-                    Image(systemName: launchAtLogin ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 9.5))
-                    Text("登录自启")
-                        .font(.system(size: 9.5, weight: .medium))
-                }
-                .foregroundStyle(launchAtLogin ? theme.emerald : theme.text2)
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 3)
-                .background(launchAtLogin ? theme.emerald.opacity(0.14) : theme.surface2, in: Capsule())
-            }
-            .buttonStyle(PulsePressButtonStyle())
-        }
-    }
-
-    private var hotKeyRow: some View {
-        HStack(spacing: 5) {
-            Text("快捷键")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(theme.text2)
-                .frame(width: 36, alignment: .leading)
+            rowTitle("快捷键", fixedWidth: nil)
 
             HStack(spacing: 2) {
                 ForEach(GlobalHotKeyPreset.allCases) { preset in
@@ -2395,7 +2446,7 @@ private struct MenuBarSettingsStrip: View {
                         isActive: monitor.hotKeyPreset == preset,
                         accent: theme.sky,
                         theme: theme,
-                        horizontalPadding: 7,
+                        horizontalPadding: 6.5,
                         verticalPadding: 2.5,
                         fontSize: 9.5
                     ) {
@@ -2405,12 +2456,105 @@ private struct MenuBarSettingsStrip: View {
             }
             .padding(2)
             .background(theme.surface2, in: Capsule())
+        }
+    }
+
+    private var updateRow: some View {
+        HStack(spacing: 6) {
+            rowTitle("更新")
+
+            Text("v\(updateChecker.currentVersion)")
+                .font(.system(size: 10, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(theme.text2)
+
+            Text("·")
+                .font(.system(size: 10))
+                .foregroundStyle(theme.text3)
+
+            switch updateChecker.status {
+            case .checking:
+                Text("检查中…")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(theme.text3)
+
+            case .available(let version, _, _):
+                Button(action: { updateChecker.openDownload() }) {
+                    HStack(spacing: 2.5) {
+                        Text("下载 v\(version)")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .monospacedDigit()
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 8.5, weight: .bold))
+                    }
+                    .foregroundStyle(theme.emerald)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 2.5)
+                    .background(theme.emerald.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(PulsePressButtonStyle())
+
+            case .upToDate:
+                Text("已是最新")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(theme.emerald)
+
+            case .failed(let msg):
+                HStack(spacing: 5) {
+                    Text(msg)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(theme.amber)
+                    Button(action: { updateChecker.checkNow(manual: true) }) {
+                        Text("重试")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(theme.sky)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+            case .idle:
+                Button(action: { updateChecker.checkNow(manual: true) }) {
+                    Text("检查更新")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(theme.sky)
+                }
+                .buttonStyle(.plain)
+            }
 
             Spacer(minLength: 4)
 
-            Text("全局呼出/收起")
-                .font(.system(size: 9))
-                .foregroundStyle(theme.text3)
+            HStack(spacing: 5) {
+                Button(action: {
+                    monitor.toggleLaunchAtLogin()
+                    launchAtLogin = monitor.isLaunchAtLoginEnabled
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: launchAtLogin ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 9.5))
+                        Text("登录自启")
+                            .font(.system(size: 9.5, weight: .medium))
+                    }
+                    .foregroundStyle(launchAtLogin ? theme.emerald : theme.text2)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3)
+                    .background(launchAtLogin ? theme.emerald.opacity(0.14) : theme.surface2, in: Capsule())
+                }
+                .buttonStyle(PulsePressButtonStyle())
+
+                Button(action: { monitor.autoCheckUpdates.toggle() }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: monitor.autoCheckUpdates ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 9.5))
+                        Text("自动检查")
+                            .font(.system(size: 9.5, weight: .medium))
+                    }
+                    .foregroundStyle(monitor.autoCheckUpdates ? theme.emerald : theme.text2)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3)
+                    .background(monitor.autoCheckUpdates ? theme.emerald.opacity(0.14) : theme.surface2, in: Capsule())
+                }
+                .buttonStyle(PulsePressButtonStyle())
+            }
         }
     }
 }
