@@ -105,9 +105,19 @@ final class KeystrokeMonitor {
             }
         }
 
-        let nonZeroDays = dailyCounts.values.filter { $0 > 0 }
-        let total = nonZeroDays.reduce(0, +)
-        let avg = nonZeroDays.isEmpty ? 0 : Int((Double(total) / Double(nonZeroDays.count)).rounded())
+        let total = dailyCounts.values.reduce(0) { $0 + max(0, $1) }
+        // Exclude today (incomplete day) from daily average so early-morning typing doesn't drag it down.
+        let completedDays = dailyCounts.compactMap { key, count -> Int? in
+            guard count > 0, key < cachedTodayKey else { return nil }
+            return count
+        }
+        let avg: Int
+        if completedDays.isEmpty {
+            avg = todayCount
+        } else {
+            let completedTotal = completedDays.reduce(0, +)
+            avg = Int((Double(completedTotal) / Double(completedDays.count)).rounded())
+        }
 
         return KeystrokeSnapshot(
             isAuthorized: isAuthorized,
