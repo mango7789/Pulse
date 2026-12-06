@@ -66,16 +66,33 @@ private final class MenuBarDividerView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let barW: CGFloat = 1.2
-        let barH: CGFloat = 12.0
-        let rect = NSRect(
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        let barW: CGFloat = 0.85
+        let barH: CGFloat = 12.5
+        let rect = CGRect(
             x: (bounds.width - barW) * 0.5,
             y: (bounds.height - barH) * 0.5,
             width: barW,
             height: barH
         )
-        NSColor.labelColor.withAlphaComponent(0.30).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: barW * 0.5, yRadius: barW * 0.5).fill()
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let clear = NSColor.labelColor.withAlphaComponent(0.0).cgColor
+        let mid = NSColor.labelColor.withAlphaComponent(0.38).cgColor
+        let peak = NSColor.labelColor.withAlphaComponent(0.44).cgColor
+        let colors: [CGColor] = [clear, mid, peak, mid, clear]
+        let locs: [CGFloat] = [0.0, 0.30, 0.50, 0.70, 1.0]
+        guard let grad = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: locs) else { return }
+
+        cg.saveGState()
+        cg.addPath(CGPath(roundedRect: rect, cornerWidth: barW * 0.5, cornerHeight: barW * 0.5, transform: nil))
+        cg.clip()
+        cg.drawLinearGradient(
+            grad,
+            start: CGPoint(x: rect.midX, y: rect.minY),
+            end: CGPoint(x: rect.midX, y: rect.maxY),
+            options: []
+        )
+        cg.restoreGState()
     }
 }
 
@@ -120,12 +137,18 @@ private final class MenuBarMetricSlot {
         case 2:
             topLabel.textColor = .systemRed
             topLabel.alphaValue = 0.96
+            bottomLabel.textColor = .systemRed
+            bottomLabel.alphaValue = 0.84
         case 1:
             topLabel.textColor = .systemOrange
             topLabel.alphaValue = 0.92
+            bottomLabel.textColor = .systemOrange
+            bottomLabel.alphaValue = 0.80
         default:
             topLabel.textColor = .labelColor
             topLabel.alphaValue = 0.88
+            bottomLabel.textColor = .labelColor
+            bottomLabel.alphaValue = 0.72
         }
     }
 
@@ -269,11 +292,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             spark.isHidden = !monitor.showMenuBarSparkline
             self.sparklineView = spark
 
-            let cpuSlot = MenuBarMetricSlot(topText: "--%", bottomText: "CPU", monoBottom: false, widthTemplate: "100%")
-            let memSlot = MenuBarMetricSlot(topText: "--%", bottomText: "MEM", monoBottom: false, widthTemplate: "100%")
+            let cpuSlot = MenuBarMetricSlot(topText: "--%", bottomText: "CPU", monoBottom: false, widthTemplate: "99%")
+            let memSlot = MenuBarMetricSlot(topText: "--%", bottomText: "MEM", monoBottom: false, widthTemplate: "99%")
             let netSlot = MenuBarMetricSlot(topText: "↓0K", bottomText: "↑0K", monoBottom: true, widthTemplate: "↓999K")
             let pwrSlot = MenuBarMetricSlot(topText: "--W", bottomText: "--°C", monoBottom: true, widthTemplate: "99.9W")
-            let batSlot = MenuBarMetricSlot(topText: "--%", bottomText: "BAT", monoBottom: false, widthTemplate: "100%")
+            let batSlot = MenuBarMetricSlot(topText: "--%", bottomText: "BAT", monoBottom: false, widthTemplate: "99%")
 
             slots = [
                 .cpu: cpuSlot,
@@ -295,8 +318,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             hStack.orientation = .horizontal
             hStack.alignment = .centerY
             hStack.spacing = 4.0
-            hStack.setCustomSpacing(6.5, after: container)
-            hStack.setCustomSpacing(6.5, after: divider)
+            hStack.setCustomSpacing(4.0, after: container)
+            hStack.setCustomSpacing(4.0, after: divider)
             hStack.detachesHiddenViews = true
             hStack.translatesAutoresizingMaskIntoConstraints = false
             button.addSubview(hStack)
@@ -613,13 +636,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let showDivider = hasAIBlock && systemBlocks > 0
         dividerView?.isHidden = !showDivider
         if showDivider, let container = aiContainer {
-            rootRowStack?.setCustomSpacing(6.5, after: container)
-            rootRowStack?.setCustomSpacing(6.5, after: dividerView)
+            rootRowStack?.setCustomSpacing(4.0, after: container)
+            let rightGap: CGFloat = reading.showSparkline ? 4.0 : 3.5
+            rootRowStack?.setCustomSpacing(rightGap, after: dividerView)
         }
 
         rootRowStack?.layoutSubtreeIfNeeded()
         let exactW = rootRowStack?.fittingSize.width ?? 36
-        let clamped = max(14, ceil(exactW - 8.0))
+        let clamped = max(14, ceil(exactW - 10.0))
         if abs(clamped - lastAppliedLength) >= 0.5 {
             lastAppliedLength = clamped
             statusItem.length = clamped
