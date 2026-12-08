@@ -77,11 +77,11 @@ enum PulseECGIcon {
             x: (width - textSize.width) * 0.5,
             y: (height - textSize.height) * 0.5
         )
-        let size = NSSize(width: width, height: height)
         let scale: CGFloat = 2.0
         let pxW = max(1, Int(ceil(width * scale)))
         let pxH = max(1, Int(ceil(height * scale)))
-        let cs = CGColorSpaceCreateDeviceRGB()
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
 
         let waveW = max(16.0, width * 0.50)
         let travel = width + waveW + 4.0
@@ -104,52 +104,47 @@ enum PulseECGIcon {
             let headX = -2.0 + CGFloat(phase) * travel
             let tailX = headX - waveW
 
-            guard let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: pxW,
-                pixelsHigh: pxH,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
+            guard let cg = CGContext(
+                data: nil,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
                 bytesPerRow: 0,
-                bitsPerPixel: 0
+                space: cs,
+                bitmapInfo: bitmapInfo
             ) else {
                 continue
             }
-            rep.size = size
 
+            cg.scaleBy(x: scale, y: scale)
+            let nsCtx = NSGraphicsContext(cgContext: cg, flipped: false)
             NSGraphicsContext.saveGraphicsState()
-            if let nsCtx = NSGraphicsContext(bitmapImageRep: rep) {
-                NSGraphicsContext.current = nsCtx
-                nsCtx.shouldAntialias = true
-                let cg = nsCtx.cgContext
+            NSGraphicsContext.current = nsCtx
+            nsCtx.shouldAntialias = true
 
-                cg.saveGState()
-                cg.beginTransparencyLayer(auxiliaryInfo: nil)
-                (text as NSString).draw(
-                    at: textOrigin,
-                    withAttributes: [
-                        .font: font,
-                        .foregroundColor: NSColor.white
-                    ]
+            cg.saveGState()
+            cg.beginTransparencyLayer(auxiliaryInfo: nil)
+            (text as NSString).draw(
+                at: textOrigin,
+                withAttributes: [
+                    .font: font,
+                    .foregroundColor: NSColor.white
+                ]
+            )
+            if let textGrad {
+                cg.setBlendMode(.sourceIn)
+                cg.drawLinearGradient(
+                    textGrad,
+                    start: CGPoint(x: tailX, y: 0),
+                    end: CGPoint(x: headX, y: 0),
+                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
                 )
-                if let textGrad {
-                    cg.setBlendMode(.sourceIn)
-                    cg.drawLinearGradient(
-                        textGrad,
-                        start: CGPoint(x: tailX, y: 0),
-                        end: CGPoint(x: headX, y: 0),
-                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-                    )
-                }
-                cg.endTransparencyLayer()
-                cg.restoreGState()
             }
+            cg.endTransparencyLayer()
+            cg.restoreGState()
             NSGraphicsContext.restoreGraphicsState()
 
-            if let cgImg = rep.cgImage {
+            if let cgImg = cg.makeImage() {
                 frames.append(cgImg)
             }
         }

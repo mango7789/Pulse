@@ -199,14 +199,25 @@ private final class SamplingBackend: @unchecked Sendable {
         sparklineRing.append(Double(min(100, max(0, cpuPercent))))
     }
 
+    private static func quantizeMenuSpeed(_ bytesPerSec: Double) -> Double {
+        if bytesPerSec >= 10_485_760 {
+            return (bytesPerSec / 1_048_576.0).rounded() * 1_048_576.0
+        } else if bytesPerSec >= 1_048_576 {
+            return ((bytesPerSec / 1_048_576.0) * 10.0).rounded() / 10.0 * 1_048_576.0
+        } else if bytesPerSec >= 1024 {
+            return (bytesPerSec / 1024.0).rounded() * 1024.0
+        }
+        return 0
+    }
+
     private func normalizeForDiff(_ r: MenuBarReading) -> MenuBarReading {
         var norm = r
-        // Quantize floating rates/watts to display resolution so tiny noise never wakes main thread
+        // Quantize floating rates/watts to exact menu bar display resolution so unchanged text never wakes main thread
         if let d = r.downloadBytesPerSec {
-            norm.downloadBytesPerSec = (d / 1024.0).rounded() * 1024.0
+            norm.downloadBytesPerSec = Self.quantizeMenuSpeed(d)
         }
         if let u = r.uploadBytesPerSec {
-            norm.uploadBytesPerSec = (u / 1024.0).rounded() * 1024.0
+            norm.uploadBytesPerSec = Self.quantizeMenuSpeed(u)
         }
         if let w = r.systemWatts {
             norm.systemWatts = (w * 10.0).rounded() / 10.0

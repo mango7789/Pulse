@@ -1,99 +1,337 @@
 import AppKit
 import Combine
+import CoreText
 import Darwin
 import QuartzCore
 import SwiftUI
 
 private let showPopoverNotification = Notification.Name("app.pulse.Pulse.ShowPopover")
 
-// MARK: - Lightweight CoreGraphics Mini Sparkline for Menu Bar
+// MARK: - Single-View Zero-AutoLayout Menu Bar Canvas
 
-private final class MenuBarSparklineView: NSView {
-    var values: [Double] = [] {
-        didSet { needsDisplay = true }
-    }
-
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: 22, height: 14)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let w = bounds.width
-        let h = bounds.height
-        guard w > 4, h > 4 else { return }
-
-        let framePath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 2.5, yRadius: 2.5)
-        NSColor.labelColor.withAlphaComponent(0.22).setStroke()
-        framePath.lineWidth = 0.75
-        framePath.stroke()
-
-        let count = values.count
-        guard count > 0 else { return }
-
-        let maxSlots = 12
-        let slice = values.suffix(maxSlots)
-        let innerW = w - 3.0
-        let innerH = h - 3.0
-        let barW = innerW / CGFloat(maxSlots)
-        let startSlot = maxSlots - slice.count
-
-        for (i, val) in slice.enumerated() {
-            let clamped = min(100, max(0, val))
-            let ratio = CGFloat(clamped / 100.0)
-            let barH = max(1.0, innerH * ratio)
-            let x = 1.5 + CGFloat(startSlot + i) * barW
-            let rect = NSRect(x: x + 0.25, y: 1.5, width: max(0.8, barW - 0.5), height: barH)
-
-            if clamped >= 80 {
-                NSColor.systemRed.withAlphaComponent(0.92).setFill()
-            } else if clamped >= 50 {
-                NSColor.systemOrange.withAlphaComponent(0.88).setFill()
-            } else {
-                NSColor.labelColor.withAlphaComponent(0.78).setFill()
-            }
-            NSBezierPath(rect: rect).fill()
-        }
-    }
+private struct MenuBarSlotRenderItem: Equatable {
+    let top: String
+    let bottom: String
+    let monoBottom: Bool
+    let colorBucket: Int // 0 normal, 1 orange, 2 red
+    let minWidth: CGFloat
 }
 
-// MARK: - Crisp Native Vertical Divider Between Model & System Menu Bar Sections
+private struct MenuBarRenderState: Equatable {
+    var showFallbackIcon: Bool = false
+    var showAI: Bool = false
+    var aiText: String = "$0.00"
+    var aiWidth: CGFloat = 38.0
+    var aiIsRunning: Bool = false
+    var dividerStyle: MenuBarDividerStyle = .line
+    var showDivider: Bool = false
+    var showSparkline: Bool = false
+    var sparklineValues: [UInt8] = []
+    var slots: [MenuBarSlotRenderItem] = []
+}
 
-private final class MenuBarDividerView: NSView {
-    var style: MenuBarDividerStyle = .line {
-        didSet {
-            guard oldValue != style else { return }
-            invalidateIntrinsicContentSize()
+@MainActor
+private final class MenuBarCanvasView: NSView {
+    private static let aiFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+    private static let slotTopFont = NSFont.monospacedDigitSystemFont(ofSize: 9.4, weight: .medium)
+    private static let slotBotMonoFont = NSFont.monospacedDigitSystemFont(ofSize: 7.9, weight: .regular)
+    private static let slotBotFont = NSFont.systemFont(ofSize: 7.9, weight: .regular)
+
+    private static let centeredParagraph: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.alignment = .center
+        p.lineBreakMode = .byClipping
+        return p
+    }()
+
+    private static let fallbackImage: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        let img = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Pulse")?
+            .withSymbolConfiguration(cfg)
+        img?.isTemplate = true
+        return img
+    }()
+
+    static let metricMinWidths: [MenuBarMetric: CGFloat] = {
+        let templates: [MenuBarMetric: String] = [
+            .cpu: "99%",
+            .memory: "99%",
+            .network: "↓999K",
+            .power: "99.9W",
+            .battery: "99%"
+        ]
+        var result: [MenuBarMetric: CGFloat] = [:]
+        for (metric, text) in templates {
+            let w = ceil((text as NSString).size(withAttributes: [.font: slotTopFont]).width)
+            result[metric] = w
+        }
+        return result
+    }()
+
+    static func measureAITextWidth(_ text: String) -> CGFloat {
+        let w = (text as NSString).size(withAttributes: [.font: aiFont]).width
+        return max(14.0, ceil(w))
+    }
+
+    private struct LayoutCache {
+        var contentWidth: CGFloat = 0
+        var fallbackX: CGFloat? = nil
+        var aiRect: CGRect = .zero
+        var dividerX: CGFloat? = nil
+        var dividerWidth: CGFloat = 0
+        var sparklineX: CGFloat? = nil
+        var slotFrames: [(x: CGFloat, width: CGFloat, topSize: NSSize, botSize: NSSize)] = []
+    }
+
+    private var state = MenuBarRenderState()
+    private var layout = LayoutCache()
+    private var waveFrame: CGImage?
+    private var lastObservedIsDark: Bool?
+
+    var onEffectiveAppearanceChanged: ((Bool) -> Void)?
+
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // Let NSStatusBarButton handle all clicks, right-clicks, and Cmd-drag reordering natively.
+        nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if lastObservedIsDark != isDark {
+            lastObservedIsDark = isDark
+            onEffectiveAppearanceChanged?(isDark)
+        }
+        needsDisplay = true
+    }
+
+    /// Applies the new display state only when the final visual output actually changed.
+    /// Returns the required `statusItem.length` (>= contentWidth so non-key screen replicants never clip).
+    func apply(state next: MenuBarRenderState, waveFrame nextFrame: CGImage?) -> CGFloat {
+        let stateChanged = (next != state)
+        let frameChanged = (nextFrame !== waveFrame)
+        guard stateChanged || frameChanged else {
+            return requiredLength(for: state, contentWidth: layout.contentWidth)
+        }
+
+        if stateChanged {
+            state = next
+            waveFrame = nextFrame
+            recomputeLayout()
+            needsDisplay = true
+        } else if frameChanged {
+            waveFrame = nextFrame
+            if state.showAI && state.aiIsRunning && layout.aiRect.width > 0 {
+                let startX = floor((bounds.width - layout.contentWidth) * 0.5)
+                var dirty = layout.aiRect
+                dirty.origin.x += startX
+                dirty.origin.y = floor((bounds.height - dirty.height) * 0.5)
+                setNeedsDisplay(dirty.insetBy(dx: -1, dy: -1))
+            } else {
+                needsDisplay = true
+            }
+        }
+
+        return requiredLength(for: state, contentWidth: layout.contentWidth)
+    }
+
+    func updateWaveFrameOnly(_ nextFrame: CGImage?) {
+        guard nextFrame !== waveFrame else { return }
+        waveFrame = nextFrame
+        guard state.showAI && state.aiIsRunning else { return }
+        if layout.aiRect.width > 0 && bounds.width > 0 {
+            let startX = floor((bounds.width - layout.contentWidth) * 0.5)
+            var dirty = layout.aiRect
+            dirty.origin.x += startX
+            dirty.origin.y = floor((bounds.height - dirty.height) * 0.5)
+            setNeedsDisplay(dirty.insetBy(dx: -1, dy: -1))
+        } else {
             needsDisplay = true
         }
     }
 
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: style == .dot ? 3.0 : 1.5, height: 14)
+    private func requiredLength(for state: MenuBarRenderState, contentWidth: CGFloat) -> CGFloat {
+        if state.showFallbackIcon {
+            return max(20.0, ceil(contentWidth))
+        }
+        // Match exact content width so system status bar padding stays compact while keeping
+        // 100% of pixels inside button.bounds (prevents left/right clipping on non-key displays).
+        return max(14.0, ceil(contentWidth))
+    }
+
+    private func recomputeLayout() {
+        var cache = LayoutCache()
+        var cursor: CGFloat = 0
+        var hasPrevious = false
+
+        func advanceGap(_ gap: CGFloat) {
+            if hasPrevious { cursor += gap }
+        }
+
+        if state.showFallbackIcon {
+            cache.fallbackX = cursor
+            cursor += 18.0
+            hasPrevious = true
+        }
+
+        let hasSystemBlocks = state.showSparkline || !state.slots.isEmpty
+
+        if state.showAI {
+            advanceGap(4.0)
+            cache.aiRect = CGRect(x: cursor, y: 0, width: state.aiWidth, height: 20.0)
+            cursor += state.aiWidth
+            hasPrevious = true
+        }
+
+        if state.showDivider {
+            advanceGap(4.0)
+            let divW: CGFloat = (state.dividerStyle == .dot) ? 3.0 : 1.5
+            cache.dividerX = cursor
+            cache.dividerWidth = divW
+            cursor += divW
+            hasPrevious = true
+        }
+
+        if state.showSparkline {
+            if state.showDivider {
+                advanceGap(4.0)
+            } else if state.showAI && hasSystemBlocks {
+                advanceGap(6.5)
+            } else {
+                advanceGap(4.0)
+            }
+            cache.sparklineX = cursor
+            cursor += 22.0
+            hasPrevious = true
+        }
+
+        var slotFrames: [(x: CGFloat, width: CGFloat, topSize: NSSize, botSize: NSSize)] = []
+        slotFrames.reserveCapacity(state.slots.count)
+        for (idx, item) in state.slots.enumerated() {
+            if idx == 0 && !state.showSparkline {
+                if state.showDivider {
+                    advanceGap(4.0)
+                } else if state.showAI {
+                    advanceGap(5.5)
+                } else {
+                    advanceGap(4.0)
+                }
+            } else {
+                advanceGap(4.0)
+            }
+
+            let topSize = (item.top as NSString).size(withAttributes: [.font: Self.slotTopFont])
+            let botFont = item.monoBottom ? Self.slotBotMonoFont : Self.slotBotFont
+            let botSize = (item.bottom as NSString).size(withAttributes: [.font: botFont])
+            let slotW = max(item.minWidth, ceil(max(topSize.width, botSize.width)))
+            slotFrames.append((x: cursor, width: slotW, topSize: topSize, botSize: botSize))
+            cursor += slotW
+            hasPrevious = true
+        }
+
+        cache.slotFrames = slotFrames
+        cache.contentWidth = cursor
+        self.layout = cache
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        switch style {
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        let startX = (bounds.width - layout.contentWidth) * 0.5
+        let midY = bounds.height * 0.5
+
+        if let fx = layout.fallbackX, let img = Self.fallbackImage {
+            let iconRect = NSRect(x: startX + fx, y: (bounds.height - 18.0) * 0.5, width: 18.0, height: 18.0)
+            if iconRect.intersects(dirtyRect) {
+                img.draw(in: iconRect)
+            }
+        }
+
+        if state.showAI {
+            let aiRect = NSRect(
+                x: startX + layout.aiRect.minX,
+                y: (bounds.height - 20.0) * 0.5,
+                width: layout.aiRect.width,
+                height: 20.0
+            )
+            if aiRect.intersects(dirtyRect) {
+                if state.aiIsRunning, let frame = waveFrame {
+                    cg.saveGState()
+                    cg.interpolationQuality = .high
+                    cg.draw(frame, in: aiRect)
+                    cg.restoreGState()
+                } else {
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: Self.aiFont,
+                        .foregroundColor: NSColor.labelColor,
+                        .paragraphStyle: Self.centeredParagraph
+                    ]
+                    let sz = (state.aiText as NSString).size(withAttributes: attrs)
+                    let textRect = NSRect(
+                        x: aiRect.minX,
+                        y: aiRect.minY + (aiRect.height - sz.height) * 0.5,
+                        width: aiRect.width,
+                        height: sz.height
+                    )
+                    (state.aiText as NSString).draw(in: textRect, withAttributes: attrs)
+                }
+            }
+        }
+
+        if let dx = layout.dividerX {
+            let divRect = NSRect(
+                x: startX + dx,
+                y: floor(midY - 7.0),
+                width: layout.dividerWidth,
+                height: 14.0
+            )
+            if divRect.intersects(dirtyRect) {
+                drawDivider(in: divRect, cg: cg)
+            }
+        }
+
+        if let sx = layout.sparklineX {
+            let sparkRect = NSRect(
+                x: startX + sx,
+                y: floor(midY - 7.0),
+                width: 22.0,
+                height: 14.0
+            )
+            if sparkRect.intersects(dirtyRect) {
+                drawSparkline(in: sparkRect, cg: cg)
+            }
+        }
+
+        for (item, frame) in zip(state.slots, layout.slotFrames) {
+            let slotRect = NSRect(x: startX + frame.x, y: 0, width: frame.width, height: bounds.height)
+            guard slotRect.intersects(dirtyRect) else { continue }
+            drawSlot(item: item, frame: frame, in: slotRect, cg: cg)
+        }
+    }
+
+    private func drawDivider(in rect: NSRect, cg: CGContext) {
+        switch state.dividerStyle {
         case .none:
             return
         case .dot:
             let dotSize: CGFloat = 2.6
-            let rect = NSRect(
-                x: (bounds.width - dotSize) * 0.5,
-                y: (bounds.height - dotSize) * 0.5,
+            let dotRect = CGRect(
+                x: rect.minX + (rect.width - dotSize) * 0.5,
+                y: rect.minY + (rect.height - dotSize) * 0.5,
                 width: dotSize,
                 height: dotSize
             )
-            NSColor.labelColor.withAlphaComponent(0.36).setFill()
-            NSBezierPath(ovalIn: rect).fill()
+            cg.saveGState()
+            cg.setFillColor(NSColor.labelColor.withAlphaComponent(0.36).cgColor)
+            cg.fillEllipse(in: dotRect)
+            cg.restoreGState()
         case .line:
-            guard let cg = NSGraphicsContext.current?.cgContext else { return }
             let barW: CGFloat = 0.85
             let barH: CGFloat = 12.5
-            let rect = CGRect(
-                x: (bounds.width - barW) * 0.5,
-                y: (bounds.height - barH) * 0.5,
+            let barRect = CGRect(
+                x: rect.minX + (rect.width - barW) * 0.5,
+                y: rect.minY + (rect.height - barH) * 0.5,
                 width: barW,
                 height: barH
             )
@@ -106,91 +344,114 @@ private final class MenuBarDividerView: NSView {
             guard let grad = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: locs) else { return }
 
             cg.saveGState()
-            cg.addPath(CGPath(roundedRect: rect, cornerWidth: barW * 0.5, cornerHeight: barW * 0.5, transform: nil))
+            cg.addPath(CGPath(roundedRect: barRect, cornerWidth: barW * 0.5, cornerHeight: barW * 0.5, transform: nil))
             cg.clip()
             cg.drawLinearGradient(
                 grad,
-                start: CGPoint(x: rect.midX, y: rect.minY),
-                end: CGPoint(x: rect.midX, y: rect.maxY),
+                start: CGPoint(x: barRect.midX, y: barRect.minY),
+                end: CGPoint(x: barRect.midX, y: barRect.maxY),
                 options: []
             )
             cg.restoreGState()
         }
     }
-}
 
-// MARK: - Compact Two-Line Metric Slot
+    private func drawSparkline(in rect: NSRect, cg: CGContext) {
+        cg.saveGState()
+        let borderRect = rect.insetBy(dx: 0.5, dy: 0.5)
+        let borderPath = CGPath(roundedRect: borderRect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+        cg.addPath(borderPath)
+        cg.setStrokeColor(NSColor.labelColor.withAlphaComponent(0.22).cgColor)
+        cg.setLineWidth(0.75)
+        cg.strokePath()
 
-@MainActor
-private final class MenuBarMetricSlot {
-    let stack: NSStackView
-    let topLabel: NSTextField
-    let bottomLabel: NSTextField
-    var lastColorBucket: Int = -1
+        let values = state.sparklineValues
+        if !values.isEmpty {
+            let maxSlots = 12
+            let slice = values.suffix(maxSlots)
+            let innerW = rect.width - 3.0
+            let innerH = rect.height - 3.0
+            let barW = innerW / CGFloat(maxSlots)
+            let startSlot = maxSlots - slice.count
 
-    init(topText: String, bottomText: String, monoBottom: Bool, widthTemplate: String? = nil) {
-        let top = Self.makeLabel(topText, size: 9.4, weight: .medium, alpha: 0.88, monospaced: true)
-        let bot = Self.makeLabel(bottomText, size: 7.9, weight: .regular, alpha: 0.72, monospaced: monoBottom)
+            let redColor = NSColor.systemRed.withAlphaComponent(0.92).cgColor
+            let orangeColor = NSColor.systemOrange.withAlphaComponent(0.88).cgColor
+            let normalColor = NSColor.labelColor.withAlphaComponent(0.78).cgColor
 
-        let st = NSStackView(views: [top, bot])
-        st.orientation = .vertical
-        st.alignment = .centerX
-        st.spacing = -1.5
-        st.detachesHiddenViews = true
-
-        if let template = widthTemplate {
-            let probe = Self.makeLabel(template, size: 9.4, weight: .medium, alpha: 1.0, monospaced: true)
-            let minW = ceil(probe.intrinsicContentSize.width)
-            NSLayoutConstraint.activate([
-                st.widthAnchor.constraint(greaterThanOrEqualToConstant: minW),
-                top.widthAnchor.constraint(equalTo: st.widthAnchor),
-                bot.widthAnchor.constraint(equalTo: st.widthAnchor)
-            ])
+            for (i, val) in slice.enumerated() {
+                let clamped = min(100, Int(val))
+                let barH = max(1.0, innerH * CGFloat(clamped) / 100.0)
+                let x = rect.minX + 1.5 + CGFloat(startSlot + i) * barW
+                let barRect = CGRect(
+                    x: x + 0.25,
+                    y: rect.minY + 1.5,
+                    width: max(0.8, barW - 0.5),
+                    height: barH
+                )
+                if clamped >= 80 {
+                    cg.setFillColor(redColor)
+                } else if clamped >= 50 {
+                    cg.setFillColor(orangeColor)
+                } else {
+                    cg.setFillColor(normalColor)
+                }
+                cg.fill(barRect)
+            }
         }
-
-        self.stack = st
-        self.topLabel = top
-        self.bottomLabel = bot
+        cg.restoreGState()
     }
 
-    func applyColorBucket(_ bucket: Int) {
-        guard bucket != lastColorBucket else { return }
-        lastColorBucket = bucket
-        switch bucket {
+    private func drawSlot(
+        item: MenuBarSlotRenderItem,
+        frame: (x: CGFloat, width: CGFloat, topSize: NSSize, botSize: NSSize),
+        in slotRect: NSRect,
+        cg: CGContext
+    ) {
+        let topColor: NSColor
+        let botColor: NSColor
+        switch item.colorBucket {
         case 2:
-            topLabel.textColor = .systemRed
-            topLabel.alphaValue = 0.96
-            bottomLabel.textColor = .systemRed
-            bottomLabel.alphaValue = 0.84
+            topColor = NSColor.systemRed.withAlphaComponent(0.96)
+            botColor = NSColor.systemRed.withAlphaComponent(0.84)
         case 1:
-            topLabel.textColor = .systemOrange
-            topLabel.alphaValue = 0.92
-            bottomLabel.textColor = .systemOrange
-            bottomLabel.alphaValue = 0.80
+            topColor = NSColor.systemOrange.withAlphaComponent(0.92)
+            botColor = NSColor.systemOrange.withAlphaComponent(0.80)
         default:
-            topLabel.textColor = .labelColor
-            topLabel.alphaValue = 0.88
-            bottomLabel.textColor = .labelColor
-            bottomLabel.alphaValue = 0.72
+            topColor = NSColor.labelColor.withAlphaComponent(0.88)
+            botColor = NSColor.labelColor.withAlphaComponent(0.72)
         }
-    }
 
-    private static func makeLabel(
-        _ text: String,
-        size: CGFloat,
-        weight: NSFont.Weight,
-        alpha: CGFloat,
-        monospaced: Bool
-    ) -> NSTextField {
-        let lbl = NSTextField(labelWithString: text)
-        lbl.font = monospaced
-            ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
-            : NSFont.systemFont(ofSize: size, weight: weight)
-        lbl.textColor = .labelColor
-        lbl.alphaValue = alpha
-        lbl.alignment = .center
-        lbl.lineBreakMode = .byClipping
-        return lbl
+        let botFont = item.monoBottom ? Self.slotBotMonoFont : Self.slotBotFont
+        let topLine = CTLineCreateWithAttributedString(NSAttributedString(
+            string: item.top,
+            attributes: [.font: Self.slotTopFont, .foregroundColor: topColor]
+        ))
+        let botLine = CTLineCreateWithAttributedString(NSAttributedString(
+            string: item.bottom,
+            attributes: [.font: botFont, .foregroundColor: botColor]
+        ))
+
+        // Align both rows by their true optical ink centers (eliminates monospaced "1" left-bearing bias).
+        let topInk = CTLineGetBoundsWithOptions(topLine, .useGlyphPathBounds)
+        let botInk = CTLineGetBoundsWithOptions(botLine, .useGlyphPathBounds)
+
+        let rowGap: CGFloat = 2.0
+        let totalInkH = topInk.height + botInk.height + rowGap
+        let inkBottomY = (slotRect.height - totalInkH) * 0.5
+
+        let botBaselineY = inkBottomY - botInk.minY
+        let topBaselineY = inkBottomY + botInk.height + rowGap - topInk.minY
+
+        let topOriginX = slotRect.midX - topInk.midX
+        let botOriginX = slotRect.midX - botInk.midX
+
+        cg.saveGState()
+        cg.textMatrix = .identity
+        cg.textPosition = CGPoint(x: topOriginX, y: topBaselineY)
+        CTLineDraw(topLine, cg)
+        cg.textPosition = CGPoint(x: botOriginX, y: botBaselineY)
+        CTLineDraw(botLine, cg)
+        cg.restoreGState()
     }
 }
 
@@ -199,16 +460,7 @@ private final class MenuBarMetricSlot {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
-    private var fallbackIconView: NSImageView!
-    private var aiContainer: NSView!
-    private var aiContainerWidth: NSLayoutConstraint!
-    private var aiTextField: NSTextField!
-    private var aiRunningLayerView: NSView!
-    private var dividerView: MenuBarDividerView!
-    private var dividerWidthConstraint: NSLayoutConstraint!
-    private var sparklineView: MenuBarSparklineView!
-    private var slots: [MenuBarMetric: MenuBarMetricSlot] = [:]
-    private var rootRowStack: NSStackView!
+    private var canvasView: MenuBarCanvasView!
 
     private var popover: NSPopover?
     private var hostingController: NSHostingController<PopoverView>?
@@ -220,18 +472,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var lastMenuBarReading = MenuBarReading()
     private var distributedObserver: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var notificationObservers: [NSObjectProtocol] = []
     private var idleTeardownWorkItem: DispatchWorkItem?
     private var cancellables = Set<AnyCancellable>()
     private let hotKeyManager = GlobalHotKeyManager()
 
     // Pre-rendered CGImage running animation state (zero AutoLayout passes, 0 timers & 0 bytes when idle)
     private var waveTimer: Timer?
+    private var waveTimerInterval: TimeInterval = 0
     private var wavePhase: Double = 0
     private var waveSpeed: Double = 0.76
     private var runningFrameKey: String = ""
     private var runningFrames: [CGImage] = []
     private var lastFrameIndex: Int = -1
-    private var lastMenuBarIsDark: Bool?
     private var isScreenSuspended: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -260,120 +513,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.title = ""
             button.image = nil
 
-            let fallbackImgView = NSImageView(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
-            let symbolCfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
-            let symbolImg = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Pulse")?
-                .withSymbolConfiguration(symbolCfg)
-            symbolImg?.isTemplate = true
-            fallbackImgView.image = symbolImg
-            fallbackImgView.imageScaling = .scaleProportionallyDown
-            fallbackImgView.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                fallbackImgView.widthAnchor.constraint(equalToConstant: 18),
-                fallbackImgView.heightAnchor.constraint(equalToConstant: 18)
-            ])
-            fallbackImgView.isHidden = true
-            self.fallbackIconView = fallbackImgView
-
-            let container = NSView(frame: NSRect(x: 0, y: 0, width: 38, height: 20))
-            container.translatesAutoresizingMaskIntoConstraints = false
-            let wConstraint = container.widthAnchor.constraint(equalToConstant: 38)
-            NSLayoutConstraint.activate([
-                wConstraint,
-                container.heightAnchor.constraint(equalToConstant: 20)
-            ])
-            container.isHidden = !monitor.showMenuBarECG
-            self.aiContainer = container
-            self.aiContainerWidth = wConstraint
-
-            let aiLabel = NSTextField(labelWithString: "$0.00")
-            aiLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
-            aiLabel.textColor = .labelColor
-            aiLabel.alignment = .center
-            aiLabel.lineBreakMode = .byClipping
-            aiLabel.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(aiLabel)
-            NSLayoutConstraint.activate([
-                aiLabel.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-                aiLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor)
-            ])
-            self.aiTextField = aiLabel
-
-            let runningLayerView = NSView(frame: NSRect(x: 0, y: 0, width: 38, height: 20))
-            runningLayerView.wantsLayer = true
-            runningLayerView.layer?.contentsGravity = .center
-            runningLayerView.layer?.contentsScale = 2.0
-            runningLayerView.isHidden = true
-            runningLayerView.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(runningLayerView)
-            NSLayoutConstraint.activate([
-                runningLayerView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                runningLayerView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                runningLayerView.topAnchor.constraint(equalTo: container.topAnchor),
-                runningLayerView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-            self.aiRunningLayerView = runningLayerView
-
-            let divider = MenuBarDividerView(frame: NSRect(x: 0, y: 0, width: 1.5, height: 14))
-            divider.style = monitor.menuBarDividerStyle
-            divider.translatesAutoresizingMaskIntoConstraints = false
-            let divW = divider.widthAnchor.constraint(equalToConstant: monitor.menuBarDividerStyle == .dot ? 3.0 : 1.5)
-            NSLayoutConstraint.activate([
-                divW,
-                divider.heightAnchor.constraint(equalToConstant: 14)
-            ])
-            divider.isHidden = true
-            self.dividerView = divider
-            self.dividerWidthConstraint = divW
-
-            let spark = MenuBarSparklineView(frame: NSRect(x: 0, y: 0, width: 22, height: 14))
-            spark.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                spark.widthAnchor.constraint(equalToConstant: 22),
-                spark.heightAnchor.constraint(equalToConstant: 14)
-            ])
-            spark.isHidden = !monitor.showMenuBarSparkline
-            self.sparklineView = spark
-
-            let cpuSlot = MenuBarMetricSlot(topText: "--%", bottomText: "CPU", monoBottom: false, widthTemplate: "99%")
-            let memSlot = MenuBarMetricSlot(topText: "--%", bottomText: "MEM", monoBottom: false, widthTemplate: "99%")
-            let netSlot = MenuBarMetricSlot(topText: "↓0K", bottomText: "↑0K", monoBottom: true, widthTemplate: "↓999K")
-            let pwrSlot = MenuBarMetricSlot(topText: "--W", bottomText: "--°C", monoBottom: true, widthTemplate: "99.9W")
-            let batSlot = MenuBarMetricSlot(topText: "--%", bottomText: "BAT", monoBottom: false, widthTemplate: "99%")
-
-            slots = [
-                .cpu: cpuSlot,
-                .memory: memSlot,
-                .network: netSlot,
-                .power: pwrSlot,
-                .battery: batSlot
-            ]
-
-            var orderedViews: [NSView] = [fallbackImgView, container, divider, spark]
-            for metric in MenuBarMetric.allCases {
-                if let slot = slots[metric] {
-                    slot.stack.isHidden = !monitor.menuBarMetrics.contains(metric)
-                    orderedViews.append(slot.stack)
-                }
+            let canvas = MenuBarCanvasView(frame: button.bounds)
+            canvas.autoresizingMask = [.width, .height]
+            canvas.onEffectiveAppearanceChanged = { [weak self] _ in
+                self?.refreshMenuBar()
             }
-
-            let hStack = NSStackView(views: orderedViews)
-            hStack.orientation = .horizontal
-            hStack.alignment = .centerY
-            hStack.spacing = 4.0
-            hStack.setCustomSpacing(4.0, after: container)
-            hStack.setCustomSpacing(4.0, after: divider)
-            hStack.detachesHiddenViews = true
-            hStack.translatesAutoresizingMaskIntoConstraints = false
-            button.addSubview(hStack)
-
-            NSLayoutConstraint.activate([
-                hStack.centerXAnchor.constraint(equalTo: button.centerXAnchor),
-                hStack.centerYAnchor.constraint(equalTo: button.centerYAnchor)
-            ])
-
-            self.rootRowStack = hStack
+            button.addSubview(canvas)
+            self.canvasView = canvas
             statusItem.length = 48
+            lastAppliedLength = 48
         }
 
         distributedObserver = DistributedNotificationCenter.default().addObserver(
@@ -397,8 +545,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.isScreenSuspended = true
-                    self?.syncAIReadout()
                     self?.aiEngine.setPaused(true)
+                    self?.refreshMenuBar()
                 }
             }
         )
@@ -407,7 +555,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 MainActor.assumeIsolated {
                     self?.isScreenSuspended = false
                     self?.aiEngine.setPaused(false)
-                    self?.syncAIReadout()
+                    self?.refreshMenuBar()
+                }
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshMenuBar()
+                }
+            }
+        )
+
+        let center = NotificationCenter.default
+        notificationObservers.append(
+            center.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshMenuBar()
+                }
+            }
+        )
+        notificationObservers.append(
+            center.addObserver(
+                forName: .NSProcessInfoPowerStateDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshMenuBar()
                 }
             }
         )
@@ -420,23 +603,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ])
         .debounce(for: .milliseconds(40), scheduler: RunLoop.main)
         .sink { [weak self] in
-            guard let self else { return }
-            self.syncAIReadout()
-            self.renderMenuBar(self.lastMenuBarReading)
+            self?.refreshMenuBar()
         }
         .store(in: &cancellables)
 
         monitor.$showMenuBarECG
             .sink { [weak self] _ in
-                guard let self else { return }
-                self.syncAIReadout()
-                self.renderMenuBar(self.lastMenuBarReading)
+                self?.refreshMenuBar()
             }
             .store(in: &cancellables)
 
         monitor.onMenuBarUpdate = { [weak self] reading in
             self?.lastMenuBarReading = reading
-            self?.renderMenuBar(reading)
+            self?.refreshMenuBar(reading)
         }
         monitor.onAppearanceChanged = { [weak self] mode in
             self?.applyPopoverAppearance(mode)
@@ -451,13 +630,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.registerGlobalHotKey(preset)
         }
         monitor.onDividerStyleChanged = { [weak self] _ in
-            guard let self else { return }
-            self.renderMenuBar(self.lastMenuBarReading)
+            self?.refreshMenuBar()
         }
 
         registerGlobalHotKey(monitor.hotKeyPreset)
         monitor.start()
-        syncAIReadout()
+        refreshMenuBar()
         UpdateChecker.shared.scheduleStartupCheckIfNeeded(autoCheckEnabled: monitor.autoCheckUpdates)
     }
 
@@ -470,6 +648,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let nc = NSWorkspace.shared.notificationCenter
         for obs in workspaceObservers { nc.removeObserver(obs) }
         workspaceObservers.removeAll()
+        let center = NotificationCenter.default
+        for obs in notificationObservers { center.removeObserver(obs) }
+        notificationObservers.removeAll()
         waveTimer?.invalidate()
         monitor.stop()
         aiEngine.stopPolling()
@@ -493,7 +674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    // MARK: - Hybrid AI Menu Bar Readout (Native NSTextField when Idle, White-Wave Sweep when Running)
+    // MARK: - Unified Menu Bar State & Adaptive Running Wave
 
     private func currentAIBadgeText() -> String {
         switch aiEngine.menuBarDisplayMode {
@@ -504,104 +685,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func syncAIReadout() {
-        guard let button = statusItem.button,
-              let container = aiContainer,
-              let aiLabel = aiTextField,
-              let runningLayerView = aiRunningLayerView else { return }
+    private func waveAnimationProfile() -> (interval: TimeInterval?, tolerance: TimeInterval, frameCount: Int) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled {
+            return (nil, 0, 1)
+        }
+        // Multi-display setups trigger AppKit replicant snapshots on every status bar redraw;
+        // throttle wave cadence to 4 FPS to keep non-key display compositing lightweight.
+        if NSScreen.screens.count > 1 {
+            return (0.25, 0.06, 8)
+        }
+        return (0.125, 0.035, 10)
+    }
 
-        guard monitor.showMenuBarECG else {
-            container.isHidden = true
+    private func syncRunningWaveFrames(badgeText: String, targetW: CGFloat) -> (isRunning: Bool, frame: CGImage?) {
+        guard monitor.showMenuBarECG, let button = statusItem.button else {
             stopWaveAnimation()
-            return
-        }
-        container.isHidden = false
-
-        let badgeText = currentAIBadgeText()
-        if aiLabel.stringValue != badgeText {
-            aiLabel.stringValue = badgeText
-        }
-        let targetW = max(14.0, ceil(aiLabel.intrinsicContentSize.width - 0.5))
-        let widthChanged = abs((aiContainerWidth?.constant ?? 0) - targetW) > 0.4
-        if widthChanged {
-            aiContainerWidth?.constant = targetW
+            return (false, nil)
         }
 
         let runningSessions = aiEngine.activeRunningSessions
-        if !runningSessions.isEmpty && !isScreenSuspended {
-            let isDark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            var activeProviders: [AIProvider] = []
-            for s in runningSessions where !activeProviders.contains(s.provider) {
-                activeProviders.append(s.provider)
-            }
-            let providerKey = activeProviders.map(\.rawValue).joined(separator: "+")
-            let cacheKey = "\(badgeText)|\(Int(targetW * 2))|\(providerKey)|\(isDark)"
-            if runningFrameKey != cacheKey || runningFrames.isEmpty {
+        guard !runningSessions.isEmpty && !isScreenSuspended else {
+            stopWaveAnimation()
+            return (false, nil)
+        }
+
+        let profile = waveAnimationProfile()
+        let isDark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        var activeProviders: [AIProvider] = []
+        for s in runningSessions where !activeProviders.contains(s.provider) {
+            activeProviders.append(s.provider)
+        }
+        let providerKey = activeProviders.map(\.rawValue).joined(separator: "+")
+        let cacheKey = "\(badgeText)|\(Int(targetW * 2))|\(providerKey)|\(isDark)|\(profile.frameCount)"
+
+        if runningFrameKey != cacheKey || runningFrames.isEmpty {
+            let count = max(1, profile.frameCount)
+            if count == 1 {
+                // Static mid-crest brand highlight frame (0 timers, 0 wakeups)
+                let preview = PulseECGIcon.renderRunningBadgeFrames(
+                    text: badgeText,
+                    width: targetW,
+                    height: 20.0,
+                    providers: activeProviders,
+                    isDark: isDark,
+                    frameCount: 3
+                )
+                runningFrames = preview.count > 1 ? [preview[1]] : preview
+            } else {
                 runningFrames = PulseECGIcon.renderRunningBadgeFrames(
                     text: badgeText,
                     width: targetW,
                     height: 20.0,
                     providers: activeProviders,
                     isDark: isDark,
-                    frameCount: 14
+                    frameCount: count
                 )
-                runningFrameKey = cacheKey
-                lastFrameIndex = -1
             }
+            runningFrameKey = cacheKey
+            lastFrameIndex = -1
+        }
 
-            aiLabel.isHidden = true
-            runningLayerView.isHidden = false
-            applyCurrentWaveFrame()
+        let clampedTPS = max(10.0, min(180.0, aiEngine.liveLatestTPS ?? 45))
+        waveSpeed = 0.68 + (clampedTPS - 10.0) / 170.0 * 0.48
 
-            let clampedTPS = max(10.0, min(180.0, aiEngine.liveLatestTPS ?? 45))
-            waveSpeed = 0.68 + (clampedTPS - 10.0) / 170.0 * 0.48
-
-            if waveTimer == nil {
-                let dt = 0.085
+        if let dt = profile.interval {
+            if waveTimer == nil || abs(waveTimerInterval - dt) > 0.005 {
+                waveTimer?.invalidate()
                 let t = Timer.scheduledTimer(withTimeInterval: dt, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated { self?.advanceWaveFrame(by: dt) }
                 }
-                t.tolerance = 0.025
+                t.tolerance = profile.tolerance
                 waveTimer = t
+                waveTimerInterval = dt
             }
         } else {
-            stopWaveAnimation()
+            waveTimer?.invalidate()
+            waveTimer = nil
+            waveTimerInterval = 0
         }
 
-        if widthChanged {
-            renderMenuBar(lastMenuBarReading)
-        }
-    }
-
-    private func applyCurrentWaveFrame() {
-        guard !runningFrames.isEmpty, let layer = aiRunningLayerView?.layer else { return }
+        guard !runningFrames.isEmpty else { return (false, nil) }
         let idx = min(runningFrames.count - 1, max(0, Int(wavePhase * Double(runningFrames.count))))
-        if idx != lastFrameIndex {
-            lastFrameIndex = idx
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.contents = runningFrames[idx]
-            CATransaction.commit()
-        }
+        lastFrameIndex = idx
+        return (true, runningFrames[idx])
     }
 
     private func advanceWaveFrame(by dt: TimeInterval) {
         guard !runningFrames.isEmpty else { return }
         wavePhase = (wavePhase + dt * waveSpeed).truncatingRemainder(dividingBy: 1.0)
-        applyCurrentWaveFrame()
+        let idx = min(runningFrames.count - 1, max(0, Int(wavePhase * Double(runningFrames.count))))
+        if idx != lastFrameIndex {
+            lastFrameIndex = idx
+            canvasView?.updateWaveFrameOnly(runningFrames[idx])
+        }
     }
 
     private func stopWaveAnimation() {
         waveTimer?.invalidate()
         waveTimer = nil
-        if let runningLayerView = aiRunningLayerView {
-            runningLayerView.isHidden = true
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            runningLayerView.layer?.contents = nil
-            CATransaction.commit()
-        }
-        aiTextField?.isHidden = false
+        waveTimerInterval = 0
         if !runningFrames.isEmpty {
             runningFrames.removeAll(keepingCapacity: false)
             runningFrameKey = ""
@@ -609,104 +791,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    // MARK: - Combined Menu Bar Layout
+    private func refreshMenuBar(_ overrideReading: MenuBarReading? = nil) {
+        guard let canvasView else { return }
+        let reading = overrideReading ?? lastMenuBarReading
 
-    private func renderMenuBar(_ reading: MenuBarReading) {
-        if let button = statusItem.button {
-            let isDark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            if lastMenuBarIsDark != isDark {
-                lastMenuBarIsDark = isDark
-                syncAIReadout()
-            }
-        }
-        let activeSet = Set(reading.metrics)
         let hasAIBlock = monitor.showMenuBarECG
-        var systemBlocks = 0
+        let aiText = hasAIBlock ? currentAIBadgeText() : ""
+        let aiWidth = hasAIBlock ? MenuBarCanvasView.measureAITextWidth(aiText) : 0
+        let wave = syncRunningWaveFrames(badgeText: aiText, targetW: aiWidth)
 
-        aiContainer?.isHidden = !hasAIBlock
-
-        if reading.showSparkline {
-            sparklineView?.isHidden = false
-            sparklineView?.values = reading.cpuSparkline
-            systemBlocks += 1
-        } else {
-            sparklineView?.isHidden = true
-        }
+        let activeSet = Set(reading.metrics)
+        var slotItems: [MenuBarSlotRenderItem] = []
+        slotItems.reserveCapacity(reading.metrics.count)
 
         for metric in MenuBarMetric.allCases {
-            guard let slot = slots[metric] else { continue }
-            guard activeSet.contains(metric) else {
-                slot.stack.isHidden = true
-                continue
-            }
-
-            var top = ""
-            var bot = ""
-            var bucket = 0
-
+            guard activeSet.contains(metric) else { continue }
+            let minW = MenuBarCanvasView.metricMinWidths[metric] ?? 24.0
             switch metric {
             case .cpu:
-                top = "\(reading.cpuPercent)%"
-                bot = "CPU"
-                bucket = reading.cpuPercent >= 80 ? 2 : (reading.cpuPercent >= 50 ? 1 : 0)
+                let bucket = reading.cpuPercent >= 80 ? 2 : (reading.cpuPercent >= 50 ? 1 : 0)
+                slotItems.append(MenuBarSlotRenderItem(
+                    top: "\(reading.cpuPercent)%",
+                    bottom: "CPU",
+                    monoBottom: false,
+                    colorBucket: bucket,
+                    minWidth: minW
+                ))
             case .memory:
                 let memPct = reading.memoryPercent ?? 0
-                top = "\(memPct)%"
-                bot = "MEM"
-                bucket = memPct >= 88 ? 2 : (memPct >= 75 ? 1 : 0)
+                let bucket = memPct >= 88 ? 2 : (memPct >= 75 ? 1 : 0)
+                slotItems.append(MenuBarSlotRenderItem(
+                    top: "\(memPct)%",
+                    bottom: "MEM",
+                    monoBottom: false,
+                    colorBucket: bucket,
+                    minWidth: minW
+                ))
             case .network:
-                top = "↓" + Formatters.compactMenuSpeed(reading.downloadBytesPerSec ?? 0)
-                bot = "↑" + Formatters.compactMenuSpeed(reading.uploadBytesPerSec ?? 0)
-                bucket = 0
+                slotItems.append(MenuBarSlotRenderItem(
+                    top: "↓" + Formatters.compactMenuSpeed(reading.downloadBytesPerSec ?? 0),
+                    bottom: "↑" + Formatters.compactMenuSpeed(reading.uploadBytesPerSec ?? 0),
+                    monoBottom: true,
+                    colorBucket: 0,
+                    minWidth: minW
+                ))
             case .power:
-                top = reading.systemWatts.map { String(format: "%.1fW", $0) } ?? "--W"
-                bot = reading.cpuCelsius.map { "\($0)°C" } ?? "--°C"
+                let top = reading.systemWatts.map { String(format: "%.1fW", $0) } ?? "--W"
+                let bot = reading.cpuCelsius.map { "\($0)°C" } ?? "--°C"
                 let temp = reading.cpuCelsius ?? 0
-                bucket = temp >= 82 ? 2 : (temp >= 65 ? 1 : 0)
+                let bucket = temp >= 82 ? 2 : (temp >= 65 ? 1 : 0)
+                slotItems.append(MenuBarSlotRenderItem(
+                    top: top,
+                    bottom: bot,
+                    monoBottom: true,
+                    colorBucket: bucket,
+                    minWidth: minW
+                ))
             case .battery:
-                if let bat = reading.batteryPercent {
-                    top = "\(bat)%"
-                    bot = reading.batteryCharging ? "⚡BAT" : "BAT"
-                    bucket = (!reading.batteryCharging && bat <= 20) ? 2 : ((!reading.batteryCharging && bat <= 35) ? 1 : 0)
-                } else {
-                    slot.stack.isHidden = true
-                    continue
-                }
+                guard let bat = reading.batteryPercent else { continue }
+                let bucket = (!reading.batteryCharging && bat <= 20) ? 2 : ((!reading.batteryCharging && bat <= 35) ? 1 : 0)
+                slotItems.append(MenuBarSlotRenderItem(
+                    top: "\(bat)%",
+                    bottom: reading.batteryCharging ? "⚡BAT" : "BAT",
+                    monoBottom: false,
+                    colorBucket: bucket,
+                    minWidth: minW
+                ))
             }
-
-            slot.stack.isHidden = false
-            slot.topLabel.stringValue = top
-            slot.bottomLabel.stringValue = bot
-            slot.applyColorBucket(bucket)
-            systemBlocks += 1
         }
 
+        let systemBlocks = slotItems.count + (reading.showSparkline ? 1 : 0)
         let hasBothSides = hasAIBlock && systemBlocks > 0
         let dividerStyle = monitor.menuBarDividerStyle
         let showDivider = hasBothSides && dividerStyle != .none
-        dividerView?.style = dividerStyle
-        dividerWidthConstraint?.constant = (dividerStyle == .dot) ? 3.0 : 1.5
-        dividerView?.isHidden = !showDivider
-        if hasBothSides, let container = aiContainer {
-            if showDivider {
-                rootRowStack?.setCustomSpacing(4.0, after: container)
-                let rightGap: CGFloat = reading.showSparkline ? 4.0 : 3.5
-                rootRowStack?.setCustomSpacing(rightGap, after: dividerView)
-            } else {
-                let plainGap: CGFloat = reading.showSparkline ? 6.5 : 5.5
-                rootRowStack?.setCustomSpacing(plainGap, after: container)
-            }
-        }
-
         let showFallbackIcon = !hasAIBlock && systemBlocks == 0
-        fallbackIconView?.isHidden = !showFallbackIcon
 
-        rootRowStack?.layoutSubtreeIfNeeded()
-        let exactW = rootRowStack?.fittingSize.width ?? 36
-        let clamped = showFallbackIcon ? max(22, ceil(exactW)) : max(14, ceil(exactW - 10.0))
-        if abs(clamped - lastAppliedLength) >= 0.5 {
-            lastAppliedLength = clamped
-            statusItem.length = clamped
+        let sparkValues: [UInt8] = reading.showSparkline
+            ? reading.cpuSparkline.map { UInt8(min(100, max(0, Int($0.rounded())))) }
+            : []
+
+        let state = MenuBarRenderState(
+            showFallbackIcon: showFallbackIcon,
+            showAI: hasAIBlock,
+            aiText: aiText,
+            aiWidth: aiWidth,
+            aiIsRunning: wave.isRunning,
+            dividerStyle: dividerStyle,
+            showDivider: showDivider,
+            showSparkline: reading.showSparkline,
+            sparklineValues: sparkValues,
+            slots: slotItems
+        )
+
+        let targetLength = canvasView.apply(state: state, waveFrame: wave.frame)
+        if abs(targetLength - lastAppliedLength) >= 0.5 {
+            lastAppliedLength = targetLength
+            statusItem.length = targetLength
         }
     }
 
@@ -857,8 +1037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let updated = PulseConfigStore.shared.reloadIfModifiedOnDisk() else { return }
         monitor.applyExternalConfig(updated)
         aiEngine.applyExternalConfig(updated)
-        syncAIReadout()
-        renderMenuBar(lastMenuBarReading)
+        refreshMenuBar()
     }
 
     @objc private func openConfigFileAction() {
