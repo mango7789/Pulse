@@ -11,10 +11,28 @@ enum PulseECGIcon {
 
     static func wavePalette(for providers: [AIProvider], isDark: Bool) -> WavePalette {
         let hasGPT = providers.contains(.gpt)
-        let hasGemini = providers.contains(.gemini) || providers.isEmpty
+        let hasGemini = providers.contains(.gemini)
+        let hasClaude = providers.contains(.claude)
+        let activeCount = (hasGPT ? 1 : 0) + (hasGemini ? 1 : 0) + (hasClaude ? 1 : 0)
 
-        if hasGPT && hasGemini {
-            // Blended GPT Emerald -> Gemini Violet slider (no white bleach)
+        if activeCount >= 2 {
+            if hasClaude && !hasGPT {
+                // Blended Gemini Violet -> Claude Warm Amber
+                if isDark {
+                    return WavePalette(
+                        baseTrack: NSColor(calibratedRed: 0.68, green: 0.44, blue: 0.72, alpha: 0.72),
+                        midGlow: NSColor(calibratedRed: 0.72, green: 0.52, blue: 0.99, alpha: 1.0),
+                        crestPeak: NSColor(calibratedRed: 0.99, green: 0.68, blue: 0.36, alpha: 1.0)
+                    )
+                } else {
+                    return WavePalette(
+                        baseTrack: NSColor(calibratedRed: 0.56, green: 0.34, blue: 0.54, alpha: 0.52),
+                        midGlow: NSColor(calibratedRed: 0.54, green: 0.34, blue: 0.96, alpha: 1.0),
+                        crestPeak: NSColor(calibratedRed: 0.86, green: 0.44, blue: 0.14, alpha: 1.0)
+                    )
+                }
+            }
+            // Blended GPT Emerald -> Gemini Violet (or multi-provider)
             if isDark {
                 return WavePalette(
                     baseTrack: NSColor(calibratedRed: 0.30, green: 0.56, blue: 0.78, alpha: 0.72),
@@ -26,6 +44,21 @@ enum PulseECGIcon {
                     baseTrack: NSColor(calibratedRed: 0.16, green: 0.36, blue: 0.62, alpha: 0.52),
                     midGlow: NSColor(calibratedRed: 0.02, green: 0.62, blue: 0.43, alpha: 1.0),
                     crestPeak: NSColor(calibratedRed: 0.54, green: 0.34, blue: 0.96, alpha: 1.0)
+                )
+            }
+        } else if hasClaude {
+            // Pure Warm Terracotta / Amber monochrome wave for Claude
+            if isDark {
+                return WavePalette(
+                    baseTrack: NSColor(calibratedRed: 0.84, green: 0.46, blue: 0.22, alpha: 0.72),
+                    midGlow: NSColor(calibratedRed: 0.96, green: 0.58, blue: 0.28, alpha: 0.96),
+                    crestPeak: NSColor(calibratedRed: 1.00, green: 0.78, blue: 0.48, alpha: 1.0)
+                )
+            } else {
+                return WavePalette(
+                    baseTrack: NSColor(calibratedRed: 0.72, green: 0.34, blue: 0.10, alpha: 0.48),
+                    midGlow: NSColor(calibratedRed: 0.84, green: 0.42, blue: 0.12, alpha: 0.90),
+                    crestPeak: NSColor(calibratedRed: 0.94, green: 0.52, blue: 0.18, alpha: 1.0)
                 )
             }
         } else if hasGPT {

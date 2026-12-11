@@ -166,12 +166,13 @@ final class AntigravityCollector: @unchecked Sendable {
                     || (directRow == nil && parsed != nil && age < 45)
 
                 if isRunning {
+                    let latestModel = parsed?.latestModel ?? "gemini"
                     runningSessions.append(ActiveSession(
                         id: "\(source.sourceName)::\(cid)",
-                        provider: .gemini,
+                        provider: Self.inferProvider(for: latestModel),
                         sourceApp: source.sourceName,
                         title: "",
-                        model: parsed?.latestModel ?? "gemini",
+                        model: latestModel,
                         state: .running(detail: "运行中"),
                         updatedAt: updatedAt,
                         totalTokens: parsed?.totalTokens ?? 0,
@@ -402,7 +403,7 @@ final class AntigravityCollector: @unchecked Sendable {
         t.totalTokens += input + output
         if date != nil { t.pendingRecord = t.history.rows.count }
         t.history.rows.append(RequestRecord(
-            provider: .gemini,
+            provider: Self.inferProvider(for: t.latestModel),
             model: t.latestModel,
             timestamp: t.lastStepAt,
             inputTokens: input,
@@ -411,5 +412,13 @@ final class AntigravityCollector: @unchecked Sendable {
             tps: nil,
             project: project
         ))
+    }
+
+    private static func inferProvider(for model: String) -> AIProvider {
+        let lower = model.lowercased()
+        if lower.contains("claude") {
+            return .claude
+        }
+        return .gemini
     }
 }

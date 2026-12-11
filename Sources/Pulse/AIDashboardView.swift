@@ -16,9 +16,18 @@ private enum AIProviderBlend {
             : NSColor(calibratedRed: 0.545, green: 0.345, blue: 0.965, alpha: 1.0)
     }
 
+    static func nsAmber(isDark: Bool) -> NSColor {
+        isDark
+            ? NSColor(calibratedRed: 0.955, green: 0.575, blue: 0.285, alpha: 1.0)
+            : NSColor(calibratedRed: 0.835, green: 0.425, blue: 0.135, alpha: 1.0)
+    }
+
     /// Blends GPT (Emerald) and Gemini (Violet) along a direct Emerald -> Jade -> Plum-Indigo -> Amethyst -> Violet curve
     /// without passing through sky/royal blue, so mixed states clearly read as Green + Purple.
     static func mixNSColor(gpt: Double, gemini: Double, isDark: Bool, defaultFilter: ProviderFilter = .all) -> NSColor {
+        if defaultFilter == .claude {
+            return nsAmber(isDark: isDark)
+        }
         let gVal = max(0, gpt)
         let mVal = max(0, gemini)
         let sum = gVal + mVal
@@ -26,7 +35,8 @@ private enum AIProviderBlend {
             switch defaultFilter {
             case .gpt: return nsEmerald(isDark: isDark)
             case .gemini: return nsViolet(isDark: isDark)
-            case .all, .claude:
+            case .claude: return nsAmber(isDark: isDark)
+            case .all:
                 return mixByRatio(0.5, isDark: isDark)
             }
         }
@@ -42,7 +52,9 @@ private enum AIProviderBlend {
             return nsEmerald(isDark: isDark)
         case .gemini:
             return nsViolet(isDark: isDark)
-        case .all, .claude:
+        case .claude:
+            return nsAmber(isDark: isDark)
+        case .all:
             let g = max(0, gpt)
             let m = max(0, gemini)
             if g <= 0 && m <= 0 { return mixByRatio(0.5, isDark: isDark) }
@@ -183,15 +195,20 @@ private struct AIDashboardComputed: Sendable {
     var geminiInputTokens: Int = 0
     var geminiOutputTokens: Int = 0
     var geminiCachedTokens: Int = 0
+    var claudeInputTokens: Int = 0
+    var claudeOutputTokens: Int = 0
+    var claudeCachedTokens: Int = 0
 
     var totalTokens: Int = 0
     var requestCount: Int = 0
     var gptRequests: Int = 0
     var geminiRequests: Int = 0
+    var claudeRequests: Int = 0
 
     var estimatedCostUSD: Double = 0
     var gptCostUSD: Double = 0
     var geminiCostUSD: Double = 0
+    var claudeCostUSD: Double = 0
     var cacheSavedUSD: Double = 0
     var avgTPS: Double? = nil
 
@@ -331,6 +348,12 @@ private struct AIDashboardComputed: Sendable {
                 out.geminiOutputTokens += r.outputTokens
                 out.geminiCachedTokens += r.cachedTokens
                 geminiCharge.add(charge)
+            } else if r.provider == .claude {
+                out.claudeRequests += r.requestCount
+                out.claudeInputTokens += r.inputTokens
+                out.claudeOutputTokens += r.outputTokens
+                out.claudeCachedTokens += r.cachedTokens
+                out.claudeCostUSD += charge.usd
             }
 
             if let tps = r.tps {
@@ -627,7 +650,8 @@ struct AIDashboardView: View {
         switch engine.providerFilter {
         case .gpt: return theme.emerald
         case .gemini: return theme.violet
-        case .all, .claude:
+        case .claude: return theme.amber
+        case .all:
             return AIProviderBlend.mixColor(gpt: gpt, gemini: gemini, isDark: theme.isDark, defaultFilter: .all)
         }
     }
@@ -754,14 +778,17 @@ struct AIDashboardView: View {
             Spacer(minLength: 2)
 
             HStack(spacing: 2) {
-                AISegmentPill(title: "全部", dotColor: nil, isActive: engine.providerFilter == .all, theme: theme, horizontalPadding: 9, verticalPadding: 4, fontSize: 10.5) {
+                AISegmentPill(title: "全部", dotColor: nil, isActive: engine.providerFilter == .all, theme: theme, horizontalPadding: 7.5, verticalPadding: 4, fontSize: 10.5) {
                     engine.providerFilter = .all
                 }
-                AISegmentPill(title: "GPT", dotColor: theme.emerald, isActive: engine.providerFilter == .gpt, theme: theme, horizontalPadding: 9, verticalPadding: 4, fontSize: 10.5) {
+                AISegmentPill(title: "GPT", dotColor: theme.emerald, isActive: engine.providerFilter == .gpt, theme: theme, horizontalPadding: 7.5, verticalPadding: 4, fontSize: 10.5) {
                     engine.providerFilter = .gpt
                 }
-                AISegmentPill(title: "Gemini", dotColor: theme.violet, isActive: engine.providerFilter == .gemini, theme: theme, horizontalPadding: 9, verticalPadding: 4, fontSize: 10.5) {
+                AISegmentPill(title: "Gemini", dotColor: theme.violet, isActive: engine.providerFilter == .gemini, theme: theme, horizontalPadding: 7.5, verticalPadding: 4, fontSize: 10.5) {
                     engine.providerFilter = .gemini
+                }
+                AISegmentPill(title: "Claude", dotColor: theme.amber, isActive: engine.providerFilter == .claude, theme: theme, horizontalPadding: 7.5, verticalPadding: 4, fontSize: 10.5) {
+                    engine.providerFilter = .claude
                 }
             }
             .padding(2)
@@ -814,9 +841,12 @@ struct AIDashboardView: View {
 
             HStack(spacing: 4) {
                 if engine.providerFilter == .all {
-                    Text("GPT \(AIFormatters.tokens(data.gptRequests)) · Gemini \(AIFormatters.tokens(data.geminiRequests))")
+                    let breakdown = data.claudeRequests > 0
+                        ? "GPT \(AIFormatters.tokens(data.gptRequests)) · Gem \(AIFormatters.tokens(data.geminiRequests)) · Claude \(AIFormatters.tokens(data.claudeRequests))"
+                        : "GPT \(AIFormatters.tokens(data.gptRequests)) · Gemini \(AIFormatters.tokens(data.geminiRequests))"
+                    Text(breakdown)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .minimumScaleFactor(0.8)
                 } else {
                     Text("曲线窗口 \(trendSpanHint)")
                 }
@@ -1259,7 +1289,22 @@ struct AIDashboardView: View {
     }
 
     private func modelSliceColor(model: AIModelRowData, index: Int) -> Color {
-        if model.provider == .gemini {
+        if model.provider == .claude {
+            let amberShades: [Color] = theme.isDark
+                ? [
+                    Color(red: 0.955, green: 0.575, blue: 0.285), // Warm Terracotta
+                    Color(red: 0.990, green: 0.705, blue: 0.365), // Soft Amber
+                    Color(red: 0.885, green: 0.455, blue: 0.235), // Burnt Sienna
+                    Color(red: 0.965, green: 0.635, blue: 0.425)  // Peach Coral
+                ]
+                : [
+                    Color(red: 0.835, green: 0.425, blue: 0.135), // Deep Terracotta
+                    Color(red: 0.910, green: 0.535, blue: 0.165), // Warm Amber
+                    Color(red: 0.745, green: 0.345, blue: 0.115), // Rust Orange
+                    Color(red: 0.875, green: 0.485, blue: 0.265)  // Clay Coral
+                ]
+            return amberShades[index % amberShades.count]
+        } else if model.provider == .gemini {
             let violetShades: [Color] = theme.isDark
                 ? [
                     Color(red: 0.685, green: 0.545, blue: 0.990), // Vivid Violet
@@ -1302,7 +1347,7 @@ struct AIDashboardView: View {
         switch provider {
         case .gpt: return theme.emerald
         case .gemini: return theme.violet
-        case .claude: return theme.violet
+        case .claude: return theme.amber
         }
     }
 
@@ -1345,8 +1390,8 @@ private struct ProjectUsageRowView: View {
             HStack(spacing: 2.5) {
                 HStack(spacing: 1.5) {
                     ForEach(proj.providers) { p in
-                        let pColor = p == .gpt ? theme.emerald : theme.violet
-                        Text(p == .gpt ? "GPT" : "Gemini")
+                        let pColor: Color = p == .gpt ? theme.emerald : (p == .claude ? theme.amber : theme.violet)
+                        Text(p.rawValue)
                             .font(.system(size: 6.6, weight: .bold))
                             .foregroundStyle(pColor)
                             .lineLimit(1)
@@ -1412,7 +1457,8 @@ private struct ProjectUsageRowView: View {
                         switch providerFilter {
                         case .gpt: color = theme.emerald
                         case .gemini: color = theme.violet
-                        case .all, .claude:
+                        case .claude: color = theme.amber
+                        case .all:
                             color = AIProviderBlend.mixColor(
                                 gpt: Double(d.gptTokens),
                                 gemini: Double(d.geminiTokens),
@@ -2191,7 +2237,8 @@ private struct BlendedAreaSpark: View {
                 switch providerFilter {
                 case .gpt: bucketColor = theme.emerald
                 case .gemini: bucketColor = theme.violet
-                case .all, .claude:
+                case .claude: bucketColor = theme.amber
+                case .all:
                     bucketColor = v.total > 0
                         ? AIProviderBlend.mixColor(gpt: v.gpt, gemini: v.gemini, isDark: theme.isDark, defaultFilter: .all)
                         : fallbackColor

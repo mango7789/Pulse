@@ -126,6 +126,7 @@ final class MonitorEngine: ObservableObject {
     @Published private(set) var health: [CollectorHealth] = []
     private let codexCollector = CodexCollector()
     private let antigravityCollector = AntigravityCollector()
+    private let claudeCollector = ClaudeCollector()
     let remotes = RemoteSyncManager()
     private var localSnapshots = [LocalSource: CollectorSnapshot]()
     private var recordRevisions = Set<UUID>()
@@ -182,7 +183,6 @@ final class MonitorEngine: ObservableObject {
                     snapshots
                         .flatMap(\.batches)
                         .flatMap(\.records)
-                        .filter { $0.provider != .claude }
                         .sorted { $0.timestamp > $1.timestamp }
                 }
                 if !immediate.isEmpty {
@@ -221,13 +221,14 @@ final class MonitorEngine: ObservableObject {
     private func refresh(_ sources: Set<LocalSource>) {
         guard !isRefreshing else { refreshPending.formUnion(sources); return }
         isRefreshing = true
-        let codex = codexCollector, agy = antigravityCollector
+        let codex = codexCollector, agy = antigravityCollector, claude = claudeCollector
         let cached = localSnapshots
         Task {
             let snapshots = await Task.detached(priority: .utility) {
                 var result = cached
                 if sources.contains(.codex) { result[.codex] = autoreleasepool { codex.collect() } }
                 if sources.contains(.antigravity) { result[.antigravity] = autoreleasepool { agy.collect() } }
+                if sources.contains(.claude) { result[.claude] = autoreleasepool { claude.collect() } }
                 return result
             }.value
             localSnapshots = snapshots
@@ -262,10 +263,10 @@ final class MonitorEngine: ObservableObject {
                         let recordsChanged = keys != previous
                         let shouldSort = needSorted && (recordsChanged || dirty)
                         let updated: [RequestRecord]? = shouldSort
-                            ? batches.flatMap(\.records).filter { $0.provider != .claude }.sorted { $0.timestamp > $1.timestamp }
+                            ? batches.flatMap(\.records).sorted { $0.timestamp > $1.timestamp }
                             : nil
                         let running = snapshots.flatMap(\.sessions)
-                            .filter { $0.state.isRunning && $0.provider != .claude }
+                            .filter { $0.state.isRunning }
                             .sorted {
                                 if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
                                 return $0.id < $1.id
@@ -385,7 +386,7 @@ final class MonitorEngine: ObservableObject {
                 var computed = BatchMenuSummary()
                 computed.validUntil = dayEnd
                 computed.hostStart = batchHostStart
-                for r in batch.records where r.provider != .claude {
+                for r in batch.records {
                     let charge = calculator.charge(for: r)
                     let hostStart = r.host.flatMap { starts[$0] }
                     if r.timestamp >= (hostStart ?? day) {

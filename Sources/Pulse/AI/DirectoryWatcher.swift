@@ -1,7 +1,7 @@
 import CoreServices
 import Foundation
 
-enum LocalSource: CaseIterable, Sendable { case codex, antigravity }
+enum LocalSource: CaseIterable, Sendable { case codex, antigravity, claude }
 
 @MainActor
 final class DirectoryWatcher {
@@ -17,7 +17,7 @@ final class DirectoryWatcher {
         let geminiPaths = ["antigravity", "antigravity-cli", "antigravity-ide"].flatMap { root in
             ["brain", "annotations", "conversation_summaries.db", "conversation_summaries.db-wal"].map { ".gemini/" + root + "/" + $0 }
         }
-        let watched = ([".codex/sessions", ".gemini/config/projects"] + geminiPaths).map { home + "/" + $0 }
+        let watched = ([".codex/sessions", ".claude/projects", ".gemini/config/projects"] + geminiPaths).map { home + "/" + $0 }
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
                                            retain: nil, release: nil, copyDescription: nil)
         let flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot
@@ -39,6 +39,8 @@ final class DirectoryWatcher {
                     }
                 } else if path.contains("/.codex/") && path.hasSuffix(".jsonl") {
                     changed.insert(.codex)
+                } else if path.contains("/.claude/") && path.hasSuffix(".jsonl") {
+                    changed.insert(.claude)
                 }
             }
             guard !changed.isEmpty else { return }

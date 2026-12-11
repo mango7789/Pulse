@@ -581,21 +581,19 @@ private enum RemotePayload: Decodable {
                 let totalTok = try r.decode(Int.self)
                 let latestTps = try r.decodeIfPresent(Double.self)
                 let proj = try project(&r)
-                if source != .claude {
-                    sessions.append(ActiveSession(
-                        id: prefix + rawId,
-                        provider: source,
-                        sourceApp: intern(app),
-                        title: title,
-                        model: intern(model),
-                        state: .running(detail: detail),
-                        updatedAt: updatedAt,
-                        totalTokens: totalTok,
-                        latestTPS: latestTps,
-                        project: proj,
-                        host: internedHost
-                    ))
-                }
+                sessions.append(ActiveSession(
+                    id: prefix + rawId,
+                    provider: source,
+                    sourceApp: intern(app),
+                    title: title,
+                    model: intern(model),
+                    state: .running(detail: detail),
+                    updatedAt: updatedAt,
+                    totalTokens: totalTok,
+                    latestTPS: latestTps,
+                    project: proj,
+                    host: internedHost
+                ))
             } else {
                 if stateKind == "stalled" {
                     _ = try r.decode(Int.self)

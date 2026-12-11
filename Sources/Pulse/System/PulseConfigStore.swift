@@ -169,7 +169,7 @@ extension PulseConfig {
         case .all: return "all"
         case .gpt: return "gpt"
         case .gemini: return "gemini"
-        case .claude: return "all"
+        case .claude: return "claude"
         }
     }
 
@@ -177,6 +177,7 @@ extension PulseConfig {
         switch raw.lowercased() {
         case "gpt": return .gpt
         case "gemini": return .gemini
+        case "claude": return .claude
         default: return .all
         }
     }
