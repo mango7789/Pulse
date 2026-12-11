@@ -140,15 +140,17 @@ private struct AIProjectUsageRow: Identifiable, Sendable {
     let providers: [AIProvider]
     let gptTokens: Int
     let geminiTokens: Int
+    let claudeTokens: Int
     let gptCostUSD: Double
     let geminiCostUSD: Double
+    let claudeCostUSD: Double
     let requests: Int
     let firstActiveAt: Date
     let lastActiveAt: Date
     let daily: [ProjectDayBucket]
 
-    var tokens: Int { gptTokens + geminiTokens }
-    var costUSD: Double { gptCostUSD + geminiCostUSD }
+    var tokens: Int { gptTokens + geminiTokens + claudeTokens }
+    var costUSD: Double { gptCostUSD + geminiCostUSD + claudeCostUSD }
 }
 
 private struct HeatmapCellMetrics: Sendable {
@@ -306,8 +308,10 @@ private struct AIDashboardComputed: Sendable {
             var host: String?
             var gptTokens: Int = 0
             var geminiTokens: Int = 0
+            var claudeTokens: Int = 0
             var gptCostUSD: Double = 0
             var geminiCostUSD: Double = 0
+            var claudeCostUSD: Double = 0
             var requests: Int = 0
             var firstActiveAt: Date
             var lastActiveAt: Date
@@ -438,6 +442,9 @@ private struct AIDashboardComputed: Sendable {
             if isGPT {
                 pEntry.gptTokens += r.totalTokens
                 pEntry.gptCostUSD += charge.usd
+            } else if r.provider == .claude {
+                pEntry.claudeTokens += r.totalTokens
+                pEntry.claudeCostUSD += charge.usd
             } else {
                 pEntry.geminiTokens += r.totalTokens
                 pEntry.geminiCostUSD += charge.usd
@@ -562,21 +569,19 @@ private struct AIDashboardComputed: Sendable {
 
         out.projects = projMap
             .sorted {
-                let aTot = $0.value.gptTokens + $0.value.geminiTokens
-                let bTot = $1.value.gptTokens + $1.value.geminiTokens
+                let aTot = $0.value.gptTokens + $0.value.geminiTokens + $0.value.claudeTokens
+                let bTot = $1.value.gptTokens + $1.value.geminiTokens + $1.value.claudeTokens
                 if aTot == bTot { return $0.value.name < $1.value.name }
                 return aTot > bTot
             }
             .map { key, val in
-                var ordered: [AIProvider] = []
-                if val.gptTokens >= val.geminiTokens {
-                    if val.gptTokens > 0 { ordered.append(.gpt) }
-                    if val.geminiTokens > 0 { ordered.append(.gemini) }
-                } else {
-                    if val.geminiTokens > 0 { ordered.append(.gemini) }
-                    if val.gptTokens > 0 { ordered.append(.gpt) }
-                }
-                if ordered.isEmpty { ordered = [val.gptTokens >= val.geminiTokens ? .gpt : .gemini] }
+                let ranked: [(AIProvider, Int)] = [
+                    (.gpt, val.gptTokens),
+                    (.gemini, val.geminiTokens),
+                    (.claude, val.claudeTokens)
+                ]
+                var ordered = ranked.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }.map(\.0)
+                if ordered.isEmpty { ordered = [.gemini] }
                 return AIProjectUsageRow(
                     id: "\(key.unassignedBucket)|\(key.host ?? "")|\(key.base)",
                     name: val.name,
@@ -584,8 +589,10 @@ private struct AIDashboardComputed: Sendable {
                     providers: ordered,
                     gptTokens: val.gptTokens,
                     geminiTokens: val.geminiTokens,
+                    claudeTokens: val.claudeTokens,
                     gptCostUSD: val.gptCostUSD,
                     geminiCostUSD: val.geminiCostUSD,
+                    claudeCostUSD: val.claudeCostUSD,
                     requests: val.requests,
                     firstActiveAt: val.firstActiveAt,
                     lastActiveAt: val.lastActiveAt,
@@ -839,19 +846,29 @@ struct AIDashboardView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 if engine.providerFilter == .all {
-                    let breakdown = data.claudeRequests > 0
-                        ? "GPT \(AIFormatters.tokens(data.gptRequests)) · Gem \(AIFormatters.tokens(data.geminiRequests)) · Claude \(AIFormatters.tokens(data.claudeRequests))"
-                        : "GPT \(AIFormatters.tokens(data.gptRequests)) · Gemini \(AIFormatters.tokens(data.geminiRequests))"
-                    Text(breakdown)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                    HStack(spacing: 2.5) {
+                        Circle().fill(theme.emerald).frame(width: 4.5, height: 4.5)
+                        Text(AIFormatters.tokens(data.gptRequests))
+                    }
+                    HStack(spacing: 2.5) {
+                        Circle().fill(theme.violet).frame(width: 4.5, height: 4.5)
+                        Text(AIFormatters.tokens(data.geminiRequests))
+                    }
+                    if data.claudeRequests > 0 {
+                        HStack(spacing: 2.5) {
+                            Circle().fill(theme.amber).frame(width: 4.5, height: 4.5)
+                            Text(AIFormatters.tokens(data.claudeRequests))
+                        }
+                    }
                 } else {
                     Text("曲线窗口 \(trendSpanHint)")
                 }
                 Spacer(minLength: 0)
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
             .font(.system(size: 8.8))
             .monospacedDigit()
             .foregroundStyle(theme.text3)

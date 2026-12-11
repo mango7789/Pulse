@@ -11,6 +11,7 @@ enum PreviewCaptureRunner {
         var appearance: AppearanceMode = .light
         var showSettings: Bool = false
         var tab: String = "all"
+        var provider: ProviderFilter = .all
         var format: String = "jpg"
 
         static func parse(_ args: [String]) -> Options {
@@ -19,6 +20,7 @@ enum PreviewCaptureRunner {
             var appearance: AppearanceMode = .light
             var showSettings = false
             var tab = "all"
+            var provider: ProviderFilter = .all
             var format = "jpg"
 
             var i = 1
@@ -54,6 +56,11 @@ enum PreviewCaptureRunner {
                         tab = args[i + 1].lowercased()
                         i += 1
                     }
+                case "--provider":
+                    if i + 1 < args.count {
+                        provider = PulseConfig.decodeProvider(args[i + 1])
+                        i += 1
+                    }
                 case "--format":
                     if i + 1 < args.count {
                         format = args[i + 1].lowercased() == "png" ? "png" : "jpg"
@@ -71,6 +78,7 @@ enum PreviewCaptureRunner {
                 appearance: appearance,
                 showSettings: showSettings,
                 tab: tab,
+                provider: provider,
                 format: format
             )
         }
@@ -112,7 +120,7 @@ enum PreviewCaptureRunner {
         monitor.appearanceMode = opts.appearance
         monitor.isSettingsExpanded = opts.showSettings
         monitor.refreshInterval = .fast
-        aiEngine.providerFilter = .all
+        aiEngine.providerFilter = opts.provider
         aiEngine.timeRange = .all
 
         let captureSystem = (opts.tab == "all" || opts.tab == "system")
