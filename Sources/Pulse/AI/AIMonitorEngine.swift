@@ -130,6 +130,7 @@ final class MonitorEngine: ObservableObject {
     private var localSnapshots = [LocalSource: CollectorSnapshot]()
     private var recordRevisions = Set<UUID>()
     private var merging = false
+    private var lastPressureReliefAt: Date = .distantPast
     private var mergeRevision = 0
     private var timer: Timer?
 
@@ -297,6 +298,13 @@ final class MonitorEngine: ObservableObject {
                 }
                 if sortedComputed || sessionsChanged || menuChanged {
                     lastUpdated = Date()
+                }
+                if !isDashboardVisible && recordsChanged {
+                    let now = Date()
+                    if now.timeIntervalSince(lastPressureReliefAt) >= 30 {
+                        lastPressureReliefAt = now
+                        malloc_zone_pressure_relief(nil, 0)
+                    }
                 }
                 return
             }

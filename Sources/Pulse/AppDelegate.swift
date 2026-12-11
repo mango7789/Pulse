@@ -85,10 +85,40 @@ private final class MenuBarCanvasView: NSView {
 
     private var state = MenuBarRenderState()
     private var layout = LayoutCache()
-    private var waveFrame: CGImage?
+    private var waveFrameDark: CGImage?
+    private var waveFrameLight: CGImage?
     private var lastObservedIsDark: Bool?
 
-    var onEffectiveAppearanceChanged: ((Bool) -> Void)?
+    /// Dedicated sublayer for running wave frames so frame swaps only update a GPU texture pointer
+    /// without invalidating `draw(_:)` (zero NSAttributedString / divider / slot redraws per frame).
+    private let waveLayer: CALayer = {
+        let l = CALayer()
+        l.contentsScale = 2.0
+        l.contentsGravity = .resizeAspect
+        l.isHidden = true
+        l.actions = [
+            "contents": NSNull(),
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "hidden": NSNull()
+        ]
+        return l
+    }()
+
+    /// Called lazily only when the view switches to an appearance whose cached wave frame is missing.
+    var onNeedWaveAppearance: ((Bool) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.addSublayer(waveLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        layer?.addSublayer(waveLayer)
+    }
 
     override var isOpaque: Bool { false }
 
@@ -97,59 +127,92 @@ private final class MenuBarCanvasView: NSView {
         nil
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncWaveLayerGeometry()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         if lastObservedIsDark != isDark {
             lastObservedIsDark = isDark
-            onEffectiveAppearanceChanged?(isDark)
+            if state.showAI && state.aiIsRunning {
+                let missing = isDark ? (waveFrameDark == nil) : (waveFrameLight == nil)
+                if missing {
+                    onNeedWaveAppearance?(isDark)
+                }
+                syncWaveLayerContents()
+            }
+            needsDisplay = true
         }
-        needsDisplay = true
+    }
+
+    private func syncWaveLayerGeometry() {
+        let showWave = state.showAI && state.aiIsRunning && layout.aiRect.width > 0 && bounds.width > 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        waveLayer.isHidden = !showWave
+        if showWave {
+            let startX = (bounds.width - layout.contentWidth) * 0.5
+            waveLayer.frame = CGRect(
+                x: startX + layout.aiRect.minX,
+                y: (bounds.height - 20.0) * 0.5,
+                width: layout.aiRect.width,
+                height: 20.0
+            )
+        } else {
+            waveLayer.contents = nil
+        }
+        CATransaction.commit()
+    }
+
+    private func syncWaveLayerContents() {
+        let showWave = state.showAI && state.aiIsRunning && layout.aiRect.width > 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        waveLayer.isHidden = !showWave
+        if showWave {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            waveLayer.contents = isDark ? (waveFrameDark ?? waveFrameLight) : (waveFrameLight ?? waveFrameDark)
+        } else {
+            waveLayer.contents = nil
+        }
+        CATransaction.commit()
     }
 
     /// Applies the new display state only when the final visual output actually changed.
     /// Returns the required `statusItem.length` (>= contentWidth so non-key screen replicants never clip).
-    func apply(state next: MenuBarRenderState, waveFrame nextFrame: CGImage?) -> CGFloat {
+    func apply(state next: MenuBarRenderState, waveFrameDark nextDark: CGImage?, waveFrameLight nextLight: CGImage?) -> CGFloat {
         let stateChanged = (next != state)
-        let frameChanged = (nextFrame !== waveFrame)
+        let frameChanged = (nextDark !== waveFrameDark) || (nextLight !== waveFrameLight)
         guard stateChanged || frameChanged else {
             return requiredLength(for: state, contentWidth: layout.contentWidth)
         }
 
         if stateChanged {
             state = next
-            waveFrame = nextFrame
+            waveFrameDark = nextDark
+            waveFrameLight = nextLight
             recomputeLayout()
+            syncWaveLayerGeometry()
+            syncWaveLayerContents()
             needsDisplay = true
         } else if frameChanged {
-            waveFrame = nextFrame
-            if state.showAI && state.aiIsRunning && layout.aiRect.width > 0 {
-                let startX = floor((bounds.width - layout.contentWidth) * 0.5)
-                var dirty = layout.aiRect
-                dirty.origin.x += startX
-                dirty.origin.y = floor((bounds.height - dirty.height) * 0.5)
-                setNeedsDisplay(dirty.insetBy(dx: -1, dy: -1))
-            } else {
-                needsDisplay = true
-            }
+            waveFrameDark = nextDark
+            waveFrameLight = nextLight
+            syncWaveLayerContents()
         }
 
         return requiredLength(for: state, contentWidth: layout.contentWidth)
     }
 
-    func updateWaveFrameOnly(_ nextFrame: CGImage?) {
-        guard nextFrame !== waveFrame else { return }
-        waveFrame = nextFrame
+    func updateWaveFrameOnly(dark nextDark: CGImage?, light nextLight: CGImage?) {
+        guard (nextDark !== waveFrameDark) || (nextLight !== waveFrameLight) else { return }
+        waveFrameDark = nextDark
+        waveFrameLight = nextLight
         guard state.showAI && state.aiIsRunning else { return }
-        if layout.aiRect.width > 0 && bounds.width > 0 {
-            let startX = floor((bounds.width - layout.contentWidth) * 0.5)
-            var dirty = layout.aiRect
-            dirty.origin.x += startX
-            dirty.origin.y = floor((bounds.height - dirty.height) * 0.5)
-            setNeedsDisplay(dirty.insetBy(dx: -1, dy: -1))
-        } else {
-            needsDisplay = true
-        }
+        syncWaveLayerContents()
     }
 
     private func requiredLength(for state: MenuBarRenderState, contentWidth: CGFloat) -> CGFloat {
@@ -248,7 +311,7 @@ private final class MenuBarCanvasView: NSView {
             }
         }
 
-        if state.showAI {
+        if state.showAI && !state.aiIsRunning {
             let aiRect = NSRect(
                 x: startX + layout.aiRect.minX,
                 y: (bounds.height - 20.0) * 0.5,
@@ -256,26 +319,19 @@ private final class MenuBarCanvasView: NSView {
                 height: 20.0
             )
             if aiRect.intersects(dirtyRect) {
-                if state.aiIsRunning, let frame = waveFrame {
-                    cg.saveGState()
-                    cg.interpolationQuality = .high
-                    cg.draw(frame, in: aiRect)
-                    cg.restoreGState()
-                } else {
-                    let attrs: [NSAttributedString.Key: Any] = [
-                        .font: Self.aiFont,
-                        .foregroundColor: NSColor.labelColor,
-                        .paragraphStyle: Self.centeredParagraph
-                    ]
-                    let sz = (state.aiText as NSString).size(withAttributes: attrs)
-                    let textRect = NSRect(
-                        x: aiRect.minX,
-                        y: aiRect.minY + (aiRect.height - sz.height) * 0.5,
-                        width: aiRect.width,
-                        height: sz.height
-                    )
-                    (state.aiText as NSString).draw(in: textRect, withAttributes: attrs)
-                }
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: Self.aiFont,
+                    .foregroundColor: NSColor.labelColor,
+                    .paragraphStyle: Self.centeredParagraph
+                ]
+                let sz = (state.aiText as NSString).size(withAttributes: attrs)
+                let textRect = NSRect(
+                    x: aiRect.minX,
+                    y: aiRect.minY + (aiRect.height - sz.height) * 0.5,
+                    width: aiRect.width,
+                    height: sz.height
+                )
+                (state.aiText as NSString).draw(in: textRect, withAttributes: attrs)
             }
         }
 
@@ -483,7 +539,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var wavePhase: Double = 0
     private var waveSpeed: Double = 0.76
     private var runningFrameKey: String = ""
-    private var runningFrames: [CGImage] = []
+    private var runningFramesDark: [CGImage] = []
+    private var runningFramesLight: [CGImage] = []
+    private var runningFrameBadgeText: String = ""
+    private var runningFrameTargetW: CGFloat = 0
+    private var runningFrameProviders: [AIProvider] = []
+    private var runningFrameCount: Int = 0
     private var lastFrameIndex: Int = -1
     private var isScreenSuspended: Bool = false
 
@@ -515,8 +576,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
             let canvas = MenuBarCanvasView(frame: button.bounds)
             canvas.autoresizingMask = [.width, .height]
-            canvas.onEffectiveAppearanceChanged = { [weak self] _ in
-                self?.refreshMenuBar()
+            canvas.onNeedWaveAppearance = { [weak self] isDark in
+                self?.ensureWaveAppearance(isDark)
             }
             button.addSubview(canvas)
             self.canvasView = canvas
@@ -689,24 +750,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled {
             return (nil, 0, 1)
         }
-        // Multi-display setups trigger AppKit replicant snapshots on every status bar redraw;
-        // throttle wave cadence to 4 FPS to keep non-key display compositing lightweight.
+        // Single-view canvas with dual dark/light BGRA caches avoids re-rasterizing on multi-display snapshots.
         if NSScreen.screens.count > 1 {
-            return (0.25, 0.06, 8)
+            return (0.10, 0.02, 12)
         }
-        return (0.125, 0.035, 10)
+        return (0.085, 0.02, 14)
     }
 
-    private func syncRunningWaveFrames(badgeText: String, targetW: CGFloat) -> (isRunning: Bool, frame: CGImage?) {
+    private func renderWaveFrames(
+        badgeText: String,
+        targetW: CGFloat,
+        providers: [AIProvider],
+        isDark: Bool,
+        count: Int
+    ) -> [CGImage] {
+        if count == 1 {
+            // Static mid-crest brand highlight frame (0 timers, 0 wakeups)
+            let preview = PulseECGIcon.renderRunningBadgeFrames(
+                text: badgeText,
+                width: targetW,
+                height: 20.0,
+                providers: providers,
+                isDark: isDark,
+                frameCount: 3
+            )
+            return preview.count > 1 ? [preview[1]] : preview
+        }
+        return PulseECGIcon.renderRunningBadgeFrames(
+            text: badgeText,
+            width: targetW,
+            height: 20.0,
+            providers: providers,
+            isDark: isDark,
+            frameCount: count
+        )
+    }
+
+    private func ensureWaveAppearance(_ isDark: Bool) {
+        guard !runningFrameKey.isEmpty, runningFrameCount > 0 else { return }
+        if isDark {
+            guard runningFramesDark.isEmpty else { return }
+            runningFramesDark = renderWaveFrames(
+                badgeText: runningFrameBadgeText,
+                targetW: runningFrameTargetW,
+                providers: runningFrameProviders,
+                isDark: true,
+                count: runningFrameCount
+            )
+        } else {
+            guard runningFramesLight.isEmpty else { return }
+            runningFramesLight = renderWaveFrames(
+                badgeText: runningFrameBadgeText,
+                targetW: runningFrameTargetW,
+                providers: runningFrameProviders,
+                isDark: false,
+                count: runningFrameCount
+            )
+        }
+        let totalCount = max(runningFramesDark.count, runningFramesLight.count)
+        guard totalCount > 0 else { return }
+        let idx = min(totalCount - 1, max(0, lastFrameIndex >= 0 ? lastFrameIndex : Int(wavePhase * Double(totalCount))))
+        canvasView?.updateWaveFrameOnly(
+            dark: idx < runningFramesDark.count ? runningFramesDark[idx] : nil,
+            light: idx < runningFramesLight.count ? runningFramesLight[idx] : nil
+        )
+    }
+
+    private func syncRunningWaveFrames(badgeText: String, targetW: CGFloat) -> (isRunning: Bool, dark: CGImage?, light: CGImage?) {
         guard monitor.showMenuBarECG, let button = statusItem.button else {
             stopWaveAnimation()
-            return (false, nil)
+            return (false, nil, nil)
         }
 
         let runningSessions = aiEngine.activeRunningSessions
         guard !runningSessions.isEmpty && !isScreenSuspended else {
             stopWaveAnimation()
-            return (false, nil)
+            return (false, nil, nil)
         }
 
         let profile = waveAnimationProfile()
@@ -716,33 +835,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             activeProviders.append(s.provider)
         }
         let providerKey = activeProviders.map(\.rawValue).joined(separator: "+")
-        let cacheKey = "\(badgeText)|\(Int(targetW * 2))|\(providerKey)|\(isDark)|\(profile.frameCount)"
+        let cacheKey = "\(badgeText)|\(Int(targetW * 2))|\(providerKey)|\(profile.frameCount)"
 
-        if runningFrameKey != cacheKey || runningFrames.isEmpty {
-            let count = max(1, profile.frameCount)
-            if count == 1 {
-                // Static mid-crest brand highlight frame (0 timers, 0 wakeups)
-                let preview = PulseECGIcon.renderRunningBadgeFrames(
-                    text: badgeText,
-                    width: targetW,
-                    height: 20.0,
-                    providers: activeProviders,
-                    isDark: isDark,
-                    frameCount: 3
-                )
-                runningFrames = preview.count > 1 ? [preview[1]] : preview
-            } else {
-                runningFrames = PulseECGIcon.renderRunningBadgeFrames(
-                    text: badgeText,
-                    width: targetW,
-                    height: 20.0,
-                    providers: activeProviders,
-                    isDark: isDark,
-                    frameCount: count
-                )
-            }
+        if runningFrameKey != cacheKey {
+            runningFramesDark.removeAll(keepingCapacity: false)
+            runningFramesLight.removeAll(keepingCapacity: false)
             runningFrameKey = cacheKey
+            runningFrameBadgeText = badgeText
+            runningFrameTargetW = targetW
+            runningFrameProviders = activeProviders
+            runningFrameCount = max(1, profile.frameCount)
             lastFrameIndex = -1
+        }
+
+        if isDark && runningFramesDark.isEmpty {
+            runningFramesDark = renderWaveFrames(
+                badgeText: badgeText,
+                targetW: targetW,
+                providers: activeProviders,
+                isDark: true,
+                count: runningFrameCount
+            )
+        } else if !isDark && runningFramesLight.isEmpty {
+            runningFramesLight = renderWaveFrames(
+                badgeText: badgeText,
+                targetW: targetW,
+                providers: activeProviders,
+                isDark: false,
+                count: runningFrameCount
+            )
         }
 
         let clampedTPS = max(10.0, min(180.0, aiEngine.liveLatestTPS ?? 45))
@@ -764,19 +885,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             waveTimerInterval = 0
         }
 
-        guard !runningFrames.isEmpty else { return (false, nil) }
-        let idx = min(runningFrames.count - 1, max(0, Int(wavePhase * Double(runningFrames.count))))
+        let totalCount = max(runningFramesDark.count, runningFramesLight.count)
+        guard totalCount > 0 else { return (false, nil, nil) }
+        let idx = min(totalCount - 1, max(0, Int(wavePhase * Double(totalCount))))
         lastFrameIndex = idx
-        return (true, runningFrames[idx])
+        return (
+            true,
+            idx < runningFramesDark.count ? runningFramesDark[idx] : nil,
+            idx < runningFramesLight.count ? runningFramesLight[idx] : nil
+        )
     }
 
     private func advanceWaveFrame(by dt: TimeInterval) {
-        guard !runningFrames.isEmpty else { return }
+        let totalCount = max(runningFramesDark.count, runningFramesLight.count)
+        guard totalCount > 0 else { return }
         wavePhase = (wavePhase + dt * waveSpeed).truncatingRemainder(dividingBy: 1.0)
-        let idx = min(runningFrames.count - 1, max(0, Int(wavePhase * Double(runningFrames.count))))
+        let idx = min(totalCount - 1, max(0, Int(wavePhase * Double(totalCount))))
         if idx != lastFrameIndex {
             lastFrameIndex = idx
-            canvasView?.updateWaveFrameOnly(runningFrames[idx])
+            canvasView?.updateWaveFrameOnly(
+                dark: idx < runningFramesDark.count ? runningFramesDark[idx] : nil,
+                light: idx < runningFramesLight.count ? runningFramesLight[idx] : nil
+            )
         }
     }
 
@@ -784,9 +914,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         waveTimer?.invalidate()
         waveTimer = nil
         waveTimerInterval = 0
-        if !runningFrames.isEmpty {
-            runningFrames.removeAll(keepingCapacity: false)
+        if !runningFramesDark.isEmpty || !runningFramesLight.isEmpty || !runningFrameKey.isEmpty {
+            runningFramesDark.removeAll(keepingCapacity: false)
+            runningFramesLight.removeAll(keepingCapacity: false)
             runningFrameKey = ""
+            runningFrameBadgeText = ""
+            runningFrameTargetW = 0
+            runningFrameProviders.removeAll(keepingCapacity: false)
+            runningFrameCount = 0
             lastFrameIndex = -1
         }
     }
@@ -883,7 +1018,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             slots: slotItems
         )
 
-        let targetLength = canvasView.apply(state: state, waveFrame: wave.frame)
+        let targetLength = canvasView.apply(state: state, waveFrameDark: wave.dark, waveFrameLight: wave.light)
         if abs(targetLength - lastAppliedLength) >= 0.5 {
             lastAppliedLength = targetLength
             statusItem.length = targetLength
