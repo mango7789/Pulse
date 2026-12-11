@@ -747,12 +747,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func waveAnimationProfile() -> (interval: TimeInterval?, tolerance: TimeInterval, frameCount: Int) {
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            || ProcessInfo.processInfo.isLowPowerModeEnabled
+            || NSScreen.screens.count > 1 {
+            // Static mid-crest brand highlight on multi-display, Reduce Motion, or Low Power Mode (0 timers, 0 wakeups).
             return (nil, 0, 1)
-        }
-        // Single-view canvas with dual dark/light BGRA caches avoids re-rasterizing on multi-display snapshots.
-        if NSScreen.screens.count > 1 {
-            return (0.10, 0.02, 12)
         }
         return (0.085, 0.02, 14)
     }
