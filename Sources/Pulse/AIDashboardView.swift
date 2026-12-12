@@ -46,7 +46,7 @@ private enum AIProviderBlend {
     /// Perceptual dual-provider blend for heatmap cells where GPT batch volume may be 10x-50x larger than Gemini:
     /// pure single-provider cells keep pure Emerald or pure Violet; dual-active cells compress volume ratio (`x^0.42`)
     /// so Gemini presence is always visibly reflected as a purple-shifted hue.
-    static func heatmapCellNSColor(gpt: Double, gemini: Double, isDark: Bool, filter: ProviderFilter) -> NSColor {
+    static func heatmapCellNSColor(gpt: Double, gemini: Double, claude: Double = 0, isDark: Bool, filter: ProviderFilter) -> NSColor {
         switch filter {
         case .gpt:
             return nsEmerald(isDark: isDark)
@@ -57,6 +57,8 @@ private enum AIProviderBlend {
         case .all:
             let g = max(0, gpt)
             let m = max(0, gemini)
+            let c = max(0, claude)
+            if g <= 0 && m <= 0 && c > 0 { return nsAmber(isDark: isDark) }
             if g <= 0 && m <= 0 { return mixByRatio(0.5, isDark: isDark) }
             if g <= 0 { return nsViolet(isDark: isDark) }
             if m <= 0 { return nsEmerald(isDark: isDark) }
@@ -108,7 +110,8 @@ private enum AIProviderBlend {
 private struct DualSplitValue: Sendable, Equatable {
     var gpt: Double = 0
     var gemini: Double = 0
-    var total: Double { gpt + gemini }
+    var claude: Double = 0
+    var total: Double { gpt + gemini + claude }
 }
 
 private struct AIModelRowData: Identifiable, Sendable {
@@ -125,12 +128,14 @@ private struct ProjectDayBucket: Sendable {
     var dateLabel: String
     var gptTokens: Int = 0
     var geminiTokens: Int = 0
+    var claudeTokens: Int = 0
     var gptCostUSD: Double = 0
     var geminiCostUSD: Double = 0
+    var claudeCostUSD: Double = 0
     var requests: Int = 0
 
-    var totalTokens: Int { gptTokens + geminiTokens }
-    var totalCostUSD: Double { gptCostUSD + geminiCostUSD }
+    var totalTokens: Int { gptTokens + geminiTokens + claudeTokens }
+    var totalCostUSD: Double { gptCostUSD + geminiCostUSD + claudeCostUSD }
 }
 
 private struct AIProjectUsageRow: Identifiable, Sendable {
@@ -156,16 +161,19 @@ private struct AIProjectUsageRow: Identifiable, Sendable {
 private struct HeatmapCellMetrics: Sendable {
     var gptTokens: Double = 0
     var geminiTokens: Double = 0
+    var claudeTokens: Double = 0
     var gptRequests: Double = 0
     var geminiRequests: Double = 0
+    var claudeRequests: Double = 0
     var gptCost: Double = 0
     var geminiCost: Double = 0
+    var claudeCost: Double = 0
 
     func pair(for metric: Int) -> DualSplitValue {
         switch metric {
-        case 0: return DualSplitValue(gpt: gptTokens, gemini: geminiTokens)
-        case 1: return DualSplitValue(gpt: gptRequests, gemini: geminiRequests)
-        default: return DualSplitValue(gpt: gptCost, gemini: geminiCost)
+        case 0: return DualSplitValue(gpt: gptTokens, gemini: geminiTokens, claude: claudeTokens)
+        case 1: return DualSplitValue(gpt: gptRequests, gemini: geminiRequests, claude: claudeRequests)
+        default: return DualSplitValue(gpt: gptCost, gemini: geminiCost, claude: claudeCost)
         }
     }
 }
@@ -456,6 +464,9 @@ private struct AIDashboardComputed: Sendable {
                 if isGPT {
                     pEntry.daily[dIdx].gptTokens += r.totalTokens
                     pEntry.daily[dIdx].gptCostUSD += charge.usd
+                } else if r.provider == .claude {
+                    pEntry.daily[dIdx].claudeTokens += r.totalTokens
+                    pEntry.daily[dIdx].claudeCostUSD += charge.usd
                 } else {
                     pEntry.daily[dIdx].geminiTokens += r.totalTokens
                     pEntry.daily[dIdx].geminiCostUSD += charge.usd
@@ -494,6 +505,13 @@ private struct AIDashboardComputed: Sendable {
                 dayToks[dayIdx].gpt += tok
                 dayReqs[dayIdx].gpt += req
                 dayCosts[dayIdx].gpt += usd
+            } else if r.provider == .claude {
+                cells[dayIdx][slot].claudeTokens += tok
+                cells[dayIdx][slot].claudeRequests += req
+                cells[dayIdx][slot].claudeCost += usd
+                dayToks[dayIdx].claude += tok
+                dayReqs[dayIdx].claude += req
+                dayCosts[dayIdx].claude += usd
             } else {
                 cells[dayIdx][slot].geminiTokens += tok
                 cells[dayIdx][slot].geminiRequests += req
@@ -511,9 +529,9 @@ private struct AIDashboardComputed: Sendable {
         for d in 0..<heatmapDays {
             for s in 0..<6 {
                 let c = cells[d][s]
-                maxTok = max(maxTok, c.gptTokens + c.geminiTokens)
-                maxReq = max(maxReq, c.gptRequests + c.geminiRequests)
-                maxCost = max(maxCost, c.gptCost + c.geminiCost)
+                maxTok = max(maxTok, c.gptTokens + c.geminiTokens + c.claudeTokens)
+                maxReq = max(maxReq, c.gptRequests + c.geminiRequests + c.claudeRequests)
+                maxCost = max(maxCost, c.gptCost + c.geminiCost + c.claudeCost)
                 maxGptTok = max(maxGptTok, c.gptTokens)
                 maxGemTok = max(maxGemTok, c.geminiTokens)
                 maxGptReq = max(maxGptReq, c.gptRequests)
@@ -1015,6 +1033,7 @@ struct AIDashboardView: View {
                         nsColor: AIProviderBlend.heatmapCellNSColor(
                             gpt: pair.gpt,
                             gemini: pair.gemini,
+                            claude: pair.claude,
                             isDark: theme.isDark,
                             filter: engine.providerFilter
                         )
@@ -1739,6 +1758,7 @@ private final class HeatmapDocumentNSView: NSView {
                     let baseColor = AIProviderBlend.heatmapCellNSColor(
                         gpt: pair.gpt,
                         gemini: pair.gemini,
+                        claude: pair.claude,
                         isDark: isDark,
                         filter: providerFilter
                     )
@@ -1766,6 +1786,7 @@ private final class HeatmapDocumentNSView: NSView {
                     let selColor = AIProviderBlend.heatmapCellNSColor(
                         gpt: pair.gpt,
                         gemini: pair.gemini,
+                        claude: pair.claude,
                         isDark: isDark,
                         filter: providerFilter
                     )
@@ -1854,12 +1875,13 @@ private final class HeatmapDocumentNSView: NSView {
         let c = cells[day][slot]
         let slotStart = slot * 4
         let timeStr = String(format: "%02d:00–%02d:00", slotStart, slotStart + 4)
-        let totTok = Int((c.gptTokens + c.geminiTokens).rounded())
-        let totReq = Int((c.gptRequests + c.geminiRequests).rounded())
-        let totCost = c.gptCost + c.geminiCost
+        let totTok = Int((c.gptTokens + c.geminiTokens + c.claudeTokens).rounded())
+        let totReq = Int((c.gptRequests + c.geminiRequests + c.claudeRequests).rounded())
+        let totCost = c.gptCost + c.geminiCost + c.claudeCost
 
         let gColor = AIProviderBlend.nsEmerald(isDark: isDark)
         let mColor = AIProviderBlend.nsViolet(isDark: isDark)
+        let cColor = AIProviderBlend.nsAmber(isDark: isDark)
 
         var lines: [TooltipDetailLine] = [
             TooltipDetailLine("\(dayLabels[day]) \(timeStr)", bold: true)
@@ -1867,19 +1889,51 @@ private final class HeatmapDocumentNSView: NSView {
         if totTok == 0 && totReq == 0 {
             lines.append(TooltipDetailLine("该时段无调用记录"))
         } else {
-            lines.append(TooltipDetailLine("合计: \(AIFormatters.compactUSD(totCost)) · \(AIFormatters.tokens(totTok)) · \(totReq) 次"))
-            lines.append(
-                TooltipDetailLine(
-                    "GPT: \(AIFormatters.compactUSD(c.gptCost)) · \(AIFormatters.tokens(Int(c.gptTokens.rounded()))) · \(Int(c.gptRequests.rounded())) 次",
-                    color: gColor
+            switch providerFilter {
+            case .gpt:
+                lines.append(
+                    TooltipDetailLine(
+                        "GPT: \(AIFormatters.compactUSD(c.gptCost)) · \(AIFormatters.tokens(Int(c.gptTokens.rounded()))) · \(Int(c.gptRequests.rounded())) 次",
+                        color: gColor
+                    )
                 )
-            )
-            lines.append(
-                TooltipDetailLine(
-                    "Gemini: \(AIFormatters.compactUSD(c.geminiCost)) · \(AIFormatters.tokens(Int(c.geminiTokens.rounded()))) · \(Int(c.geminiRequests.rounded())) 次",
-                    color: mColor
+            case .gemini:
+                lines.append(
+                    TooltipDetailLine(
+                        "Gemini: \(AIFormatters.compactUSD(c.geminiCost)) · \(AIFormatters.tokens(Int(c.geminiTokens.rounded()))) · \(Int(c.geminiRequests.rounded())) 次",
+                        color: mColor
+                    )
                 )
-            )
+            case .claude:
+                lines.append(
+                    TooltipDetailLine(
+                        "Claude: \(AIFormatters.compactUSD(c.claudeCost)) · \(AIFormatters.tokens(Int(c.claudeTokens.rounded()))) · \(Int(c.claudeRequests.rounded())) 次",
+                        color: cColor
+                    )
+                )
+            case .all:
+                lines.append(TooltipDetailLine("合计: \(AIFormatters.compactUSD(totCost)) · \(AIFormatters.tokens(totTok)) · \(totReq) 次"))
+                lines.append(
+                    TooltipDetailLine(
+                        "GPT: \(AIFormatters.compactUSD(c.gptCost)) · \(AIFormatters.tokens(Int(c.gptTokens.rounded()))) · \(Int(c.gptRequests.rounded())) 次",
+                        color: gColor
+                    )
+                )
+                lines.append(
+                    TooltipDetailLine(
+                        "Gemini: \(AIFormatters.compactUSD(c.geminiCost)) · \(AIFormatters.tokens(Int(c.geminiTokens.rounded()))) · \(Int(c.geminiRequests.rounded())) 次",
+                        color: mColor
+                    )
+                )
+                if c.claudeTokens > 0 || c.claudeRequests > 0 {
+                    lines.append(
+                        TooltipDetailLine(
+                            "Claude: \(AIFormatters.compactUSD(c.claudeCost)) · \(AIFormatters.tokens(Int(c.claudeTokens.rounded()))) · \(Int(c.claudeRequests.rounded())) 次",
+                            color: cColor
+                        )
+                    )
+                }
+            }
         }
         FloatingTooltip.shared.showLines(lines, ownerID: "ai.heatmap", isDark: isDark)
     }
