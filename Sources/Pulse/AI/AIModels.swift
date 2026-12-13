@@ -302,6 +302,28 @@ enum Pricing {
         let input: Double
         let cached: Double
         let output: Double
+        let longContextThreshold: Int
+        let longInput: Double
+        let longCached: Double
+        let longOutput: Double
+
+        init(
+            input: Double,
+            cached: Double,
+            output: Double,
+            longContextThreshold: Int = 0,
+            longInput: Double = 0,
+            longCached: Double = 0,
+            longOutput: Double = 0
+        ) {
+            self.input = input
+            self.cached = cached
+            self.output = output
+            self.longContextThreshold = longContextThreshold
+            self.longInput = longInput
+            self.longCached = longCached
+            self.longOutput = longOutput
+        }
     }
 
     /// Keep amounts in the original integer rate units until all rows have been summed.
@@ -328,11 +350,20 @@ enum Pricing {
             else if unpriced.contains(record.model) { return Charge() }
             else if let rate = Pricing.rates(for: record.model) { known[record.model] = rate; rates = rate }
             else { unpriced.insert(record.model); return Charge() }
+
+            let perRequestInput = record.isDetail
+                ? record.inputTokens
+                : record.inputTokens / max(record.requestCount, 1)
+            let isLong = rates.longContextThreshold > 0 && perRequestInput > rates.longContextThreshold
+            let inRate = isLong ? rates.longInput : rates.input
+            let cacheRate = isLong ? rates.longCached : rates.cached
+            let outRate = isLong ? rates.longOutput : rates.output
+
             let cached = Double(record.billableCachedTokens ?? min(max(record.cachedTokens, 0), max(record.inputTokens, 0)))
             let uncached = max(0, Double(record.inputTokens) - cached)
             let output = Double(max(record.outputTokens, 0))
-            return Charge(cost: uncached * rates.input + cached * rates.cached + output * rates.output,
-                          savings: cached * (rates.input - rates.cached), count: record.requestCount)
+            return Charge(cost: uncached * inRate + cached * cacheRate + output * outRate,
+                          savings: cached * (inRate - cacheRate), count: record.requestCount)
         }
     }
 
@@ -342,30 +373,118 @@ enum Pricing {
         return Estimate(estimatedCostUSD: total.usd, cacheSavedUSD: total.savings / 1_000_000_000, pricedRequests: total.count)
     }
 
-    // Milli-USD per million tokens. Claude cache creation counts as uncached input.
+    // Milli-USD per million tokens, aligned with official provider / LiteLLM rate tables.
+    // Claude cache creation counts as uncached input.
     private static func rates(for model: String) -> Rates? {
         let name = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let modelID = name.split(separator: "/").last.map(String.init) ?? name
+
+        // Gemini family
         if modelID.hasPrefix("gemini") {
-            if modelID.contains("flash") || modelID.contains("lite") || modelID.contains("-low") {
-                return Rates(input: 300, cached: 75, output: 2500)
+            if modelID.contains("4-carbon") {
+                return Rates(input: 4000, cached: 200, output: 20000)
             }
-            if modelID.contains("tiered-high") || modelID.contains("ultra") {
-                return Rates(input: 2500, cached: 625, output: 15000)
+            if modelID.contains("4-neon") {
+                return Rates(input: 3000, cached: 150, output: 15000)
             }
-            return Rates(input: 1250, cached: 310, output: 10000)
+            if modelID.contains("4-hydrogen") {
+                return Rates(input: 1500, cached: 75, output: 7500)
+            }
+            if modelID.contains("3.8-flash-cyber") {
+                return Rates(input: 1500, cached: 150, output: 7500)
+            }
+            if modelID.contains("3.8-flash") {
+                return Rates(input: 750, cached: 75, output: 3750)
+            }
+            if modelID.contains("3-flash") {
+                return Rates(input: 500, cached: 50, output: 3000)
+            }
+            if modelID.contains("2.5-flash-lite") {
+                return Rates(input: 100, cached: 10, output: 400)
+            }
+            if modelID.contains("2.5-flash") {
+                return Rates(input: 300, cached: 30, output: 2500)
+            }
+            if modelID.contains("2.5-pro") {
+                return Rates(input: 1250, cached: 125, output: 10000,
+                             longContextThreshold: 200_000, longInput: 2500, longCached: 250, longOutput: 15000)
+            }
+            if modelID.contains("flash") || modelID.contains("lite") {
+                return Rates(input: 300, cached: 30, output: 2500)
+            }
+            if modelID.contains("ultra") || modelID.contains("tiered-high") {
+                return Rates(input: 2500, cached: 250, output: 15000)
+            }
+            return Rates(input: 1250, cached: 125, output: 10000)
+        }
+
+        // GPT-6 / GPT-5.6 / GPT-5.5 / GPT-5 / Codex family
+        if modelID.contains("6.3-astra") || modelID.contains("6.2-astra") {
+            return Rates(input: 8000, cached: 400, output: 40000,
+                         longContextThreshold: 272_000, longInput: 16000, longCached: 800, longOutput: 60000)
+        }
+        if modelID.contains("6-astra") || modelID.contains("6.0-astra") {
+            return Rates(input: 10000, cached: 1000, output: 50000,
+                         longContextThreshold: 272_000, longInput: 20000, longCached: 2000, longOutput: 75000)
+        }
+        if modelID.contains("6.2-sol") || modelID.contains("6.1-sol") {
+            return Rates(input: 2000, cached: 100, output: 10000,
+                         longContextThreshold: 272_000, longInput: 4000, longCached: 200, longOutput: 15000)
+        }
+        if modelID.contains("6-sol") || modelID.contains("6.0-sol") {
+            return Rates(input: 2000, cached: 200, output: 10000,
+                         longContextThreshold: 272_000, longInput: 4000, longCached: 400, longOutput: 15000)
+        }
+        if modelID.contains("5.6-luna") {
+            return Rates(input: 200, cached: 20, output: 1200,
+                         longContextThreshold: 272_000, longInput: 400, longCached: 40, longOutput: 1800)
+        }
+        if modelID.contains("5.6-terra") {
+            return Rates(input: 2000, cached: 200, output: 12000,
+                         longContextThreshold: 272_000, longInput: 4000, longCached: 400, longOutput: 18000)
+        }
+        if modelID.contains("5.6-sol") || modelID.hasPrefix("gpt-5.5") {
+            return Rates(input: 5000, cached: 500, output: 30000,
+                         longContextThreshold: 272_000, longInput: 10000, longCached: 1000, longOutput: 45000)
+        }
+        if modelID.hasPrefix("gpt-5.4-nano") {
+            return Rates(input: 200, cached: 20, output: 1250)
+        }
+        if modelID.hasPrefix("gpt-5.4-mini") {
+            return Rates(input: 750, cached: 75, output: 4500)
+        }
+        if modelID.hasPrefix("gpt-5.4") {
+            return Rates(input: 2500, cached: 250, output: 15000,
+                         longContextThreshold: 272_000, longInput: 5000, longCached: 500, longOutput: 22500)
+        }
+        if modelID.hasPrefix("gpt-5.3") || modelID.hasPrefix("gpt-5.2") {
+            return Rates(input: 1750, cached: 175, output: 14000)
+        }
+        if modelID.hasPrefix("gpt-5-nano") {
+            return Rates(input: 50, cached: 5, output: 400)
+        }
+        if modelID.hasPrefix("gpt-5-mini") {
+            return Rates(input: 250, cached: 25, output: 2000)
+        }
+        if modelID.hasPrefix("gpt-5.1") || modelID.hasPrefix("gpt-5") {
+            return Rates(input: 1250, cached: 125, output: 10000)
         }
         if modelID.contains("mini") || modelID.contains("nano") || modelID.contains("luna") || modelID.contains("auto-review") {
-            return Rates(input: 500, cached: 125, output: 4000)
+            return Rates(input: 250, cached: 25, output: 2000)
         }
         if ["gpt", "o1", "o3", "o4", "codex", "astra", "sol", "terra"].contains(where: { modelID.hasPrefix($0) }) {
-            return Rates(input: 2500, cached: 625, output: 15000)
+            return Rates(input: 2000, cached: 200, output: 10000)
         }
+
+        // Claude family
         if ["claude-opus", "opus"].contains(where: { modelID.hasPrefix($0) }) {
             return Rates(input: 5000, cached: 500, output: 25000)
         }
         if ["claude-sonnet", "sonnet"].contains(where: { modelID.hasPrefix($0) }) {
             return Rates(input: 3000, cached: 300, output: 15000)
+        }
+        if modelID.contains("haiku-4") {
+            return Rates(input: 1000, cached: 100, output: 5000)
         }
         if ["claude-haiku", "haiku"].contains(where: { modelID.hasPrefix($0) }) {
             return Rates(input: 800, cached: 80, output: 4000)

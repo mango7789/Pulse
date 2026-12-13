@@ -17,7 +17,12 @@ final class DirectoryWatcher {
         let geminiPaths = ["antigravity", "antigravity-cli", "antigravity-ide"].flatMap { root in
             ["brain", "annotations", "conversation_summaries.db", "conversation_summaries.db-wal"].map { ".gemini/" + root + "/" + $0 }
         }
-        let watched = ([".codex/sessions", ".claude/projects", ".gemini/config/projects"] + geminiPaths).map { home + "/" + $0 }
+        let watched = ([
+            ".codex/sessions",
+            ".claude/projects",
+            ".gemini/config/projects",
+            ".t3/userdata/providers/antigravity"
+        ] + geminiPaths).map { home + "/" + $0 }
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
                                            retain: nil, release: nil, copyDescription: nil)
         let flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot
@@ -32,7 +37,7 @@ final class DirectoryWatcher {
                 }
                 guard i < paths.count else { continue }
                 let path = paths[i]
-                if path.contains("/.gemini/") {
+                if path.contains("/.gemini/") || path.contains("/.t3/userdata/providers/antigravity/") {
                     if path.hasSuffix("/transcript.jsonl") || path.hasSuffix(".pbtxt") || path.hasSuffix(".json") ||
                         path.hasSuffix("/conversation_summaries.db") || path.hasSuffix("/conversation_summaries.db-wal") {
                         changed.insert(.antigravity)

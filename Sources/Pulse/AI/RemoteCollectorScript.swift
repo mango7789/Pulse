@@ -456,6 +456,12 @@ for folder, app in (("antigravity", "Antigravity"), ("antigravity-ide", "Antigra
     root = HOME / ".gemini" / folder
     paths = {p.parents[2].name: p for p in (root / "brain").glob("*/.system_generated/logs/transcript.jsonl")}
     agy_sources.append((app, root / "conversation_summaries.db", paths))
+t3_agy_root = HOME / ".t3/userdata/providers/antigravity"
+if t3_agy_root.is_dir():
+    for acp in sorted(t3_agy_root.glob("*/antigravity-acp")):
+        if acp.is_dir():
+            paths = {p.parents[2].name: p for p in (acp / "brain").glob("*/.system_generated/logs/transcript.jsonl")}
+            agy_sources.append(("T3 Code", acp / "conversation_summaries.db", paths))
 
 
 def compact(obj):

@@ -6,6 +6,8 @@ final class AntigravityCollector: @unchecked Sendable {
     private struct DataSource {
         let rootPath: String
         let sourceName: String
+        let idPrefix: String
+        let extraConfigProjectsDir: String?
     }
 
     private struct ConversationRow {
@@ -53,12 +55,14 @@ final class AntigravityCollector: @unchecked Sendable {
     )
 
     private let decoder = JSONDecoder()
-    private let sources: [DataSource]
+    private let staticSources: [DataSource]
     private let configProjectsDir: String
+    private let t3AntigravityProvidersDir: String
     private let tails = JSONLTails<Transcript>()
     private var trackers = [String: HealthTracker]()
     private var databases = [String: SQLiteQueryCache<ConversationSummarySnapshot>]()
     private let brainListings = DirectoryListings<[String]>()
+    private let t3ProviderListings = DirectoryListings<[String]>()
     private let configProjectListings = DirectoryListings<[String: ConfigProjectMeta]>()
     private var projects = [String: Project]()
     private var internedStrings = [String: String]()
@@ -80,11 +84,35 @@ final class AntigravityCollector: @unchecked Sendable {
     init(homeDirectory: String = NSHomeDirectory()) {
         let geminiDir = (homeDirectory as NSString).appendingPathComponent(".gemini")
         self.configProjectsDir = (geminiDir as NSString).appendingPathComponent("config/projects")
-        self.sources = [
-            DataSource(rootPath: (geminiDir as NSString).appendingPathComponent("antigravity"), sourceName: "Antigravity"),
-            DataSource(rootPath: (geminiDir as NSString).appendingPathComponent("antigravity-ide"), sourceName: "Antigravity IDE"),
-            DataSource(rootPath: (geminiDir as NSString).appendingPathComponent("antigravity-cli"), sourceName: "Antigravity CLI")
+        self.t3AntigravityProvidersDir = (homeDirectory as NSString).appendingPathComponent(".t3/userdata/providers/antigravity")
+        self.staticSources = [
+            DataSource(rootPath: (geminiDir as NSString).appendingPathComponent("antigravity"), sourceName: "Antigravity", idPrefix: "Antigravity", extraConfigProjectsDir: nil),
+            DataSource(rootPath: (geminiDir as NSString).appendingPathComponent("antigravity-ide"), sourceName: "Antigravity IDE", idPrefix: "Antigravity IDE", extraConfigProjectsDir: nil),
+            DataSource(rootPath: (geminiDir as NSString).appendingPathComponent("antigravity-cli"), sourceName: "Antigravity CLI", idPrefix: "Antigravity CLI", extraConfigProjectsDir: nil)
         ]
+    }
+
+    private func discoverSources() -> [DataSource] {
+        var result = staticSources
+        let fm = FileManager.default
+        if let items = try? t3ProviderListings.read(t3AntigravityProvidersDir, load: {
+            try fm.contentsOfDirectory(atPath: t3AntigravityProvidersDir).sorted()
+        }) {
+            for item in items where !item.hasPrefix(".") {
+                let providerDir = (t3AntigravityProvidersDir as NSString).appendingPathComponent(item)
+                let acpDir = (providerDir as NSString).appendingPathComponent("antigravity-acp")
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: acpDir, isDirectory: &isDir), isDir.boolValue {
+                    result.append(DataSource(
+                        rootPath: acpDir,
+                        sourceName: "T3 Code",
+                        idPrefix: "T3 Code::\(item)",
+                        extraConfigProjectsDir: (providerDir as NSString).appendingPathComponent("config/projects")
+                    ))
+                }
+            }
+        }
+        return result
     }
 
     func collect() -> CollectorSnapshot {
@@ -92,7 +120,8 @@ final class AntigravityCollector: @unchecked Sendable {
         var batches = [RecordBatch]()
         var runningSessions: [ActiveSession] = []
         var seenFiles = Set<String>()
-        let configProjects = loadConfigProjects()
+        let sources = discoverSources()
+        let baseConfigProjects = loadConfigProjects(from: configProjectsDir)
 
         var health = [CollectorHealth]()
         for source in sources {
@@ -101,6 +130,12 @@ final class AntigravityCollector: @unchecked Sendable {
             let beforeBatches = batches.count
             defer { health.append(log.finish(hasData: batches.count > beforeBatches)) }
 
+            var configProjects = baseConfigProjects
+            if let extraDir = source.extraConfigProjectsDir {
+                for (k, v) in loadConfigProjects(from: extraDir) {
+                    configProjects[k] = v
+                }
+            }
             let summarySnap = loadConversationSummaries(source: source, configProjects: configProjects, health: &health)
             let rows = summarySnap.rows
             let parentByChild = summarySnap.parentByChild
@@ -168,7 +203,7 @@ final class AntigravityCollector: @unchecked Sendable {
                 if isRunning {
                     let latestModel = parsed?.latestModel ?? "gemini"
                     runningSessions.append(ActiveSession(
-                        id: "\(source.sourceName)::\(cid)",
+                        id: "\(source.idPrefix)::\(cid)",
                         provider: Self.inferProvider(for: latestModel),
                         sourceApp: source.sourceName,
                         title: "",
@@ -184,18 +219,19 @@ final class AntigravityCollector: @unchecked Sendable {
         }
 
         brainListings.finish()
+        t3ProviderListings.finish()
         configProjectListings.finish()
         tails.prune(seenFiles)
         return CollectorSnapshot(batches: batches, sessions: runningSessions, health: health)
     }
 
-    private func loadConfigProjects() -> [String: ConfigProjectMeta] {
+    private func loadConfigProjects(from dir: String) -> [String: ConfigProjectMeta] {
         let fm = FileManager.default
-        guard let map = try? configProjectListings.read(configProjectsDir, load: {
+        guard let map = try? configProjectListings.read(dir, load: {
             var result: [String: ConfigProjectMeta] = [:]
-            let items = try fm.contentsOfDirectory(atPath: configProjectsDir)
+            let items = try fm.contentsOfDirectory(atPath: dir)
             for file in items where file.hasSuffix(".json") {
-                let fullPath = (configProjectsDir as NSString).appendingPathComponent(file)
+                let fullPath = (dir as NSString).appendingPathComponent(file)
                 guard let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)),
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let id = (obj["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
