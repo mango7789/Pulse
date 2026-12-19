@@ -85,36 +85,28 @@ final class MonitorEngine: ObservableObject {
         }
     }
 
-    private struct MenuTotals: Sendable, Equatable {
-        var day = 0, week = 0, month = 0, all = 0
+    struct MenuTotals: Sendable, Equatable {
+        var week = 0, month = 0, all = 0
         var weekCost = 0.0, monthCost = 0.0, allCost = 0.0
         var latestTPS: Double?
-        var validUntil = Date.distantPast
-        var computedAt = Date.distantPast
-        var zone = TimeZone.current
-        var rollingStarts = [String: Date]()
-
-        func displayEquals(_ other: MenuTotals) -> Bool {
-            day == other.day && week == other.week && month == other.month && all == other.all
-                && weekCost == other.weekCost && monthCost == other.monthCost && allCost == other.allCost
-                && latestTPS == other.latestTPS
-        }
     }
 
-    private struct BatchMenuSummary: Sendable {
-        var day = 0, week = 0, month = 0, all = 0
+    fileprivate struct BatchMenuSummary: Sendable {
+        var week = 0, month = 0, all = 0
         var weekCharge = Pricing.Charge()
         var monthCharge = Pricing.Charge()
         var allCharge = Pricing.Charge()
         var latestTPS: (date: Date, value: Double)?
-        var validUntil = Date.distantFuture
-        var hostStart: Date? = nil
     }
 
-    private struct BatchSummaryCache: Sendable {
-        var dayStart = Date.distantPast
-        var zone = TimeZone.current
-        var entries = [UUID: BatchMenuSummary]()
+    struct BatchSummaryCache: Sendable {
+        fileprivate var dayStart = Date.distantPast
+        fileprivate var zone = TimeZone.current
+        fileprivate var entries = [UUID: BatchMenuSummary]()
+
+        fileprivate func isCurrent(at now: Date) -> Bool {
+            zone == TimeZone.current && dayStart == Calendar.current.startOfDay(for: now)
+        }
     }
 
     private var menu = MenuTotals()
@@ -265,9 +257,8 @@ final class MonitorEngine: ObservableObject {
             if !snapshots.isEmpty {
                 let allBatches = snapshots.flatMap(\.batches)
                 let hasUnresolvedPlaceholder = allBatches.contains(where: \.isDeferredColdPlaceholder)
-                if !hasUnresolvedPlaceholder {
+                if !hasUnresolvedPlaceholder, Set(allBatches.map(\.revision)) == recordRevisions {
                     dashboardBatches = allBatches
-                    recordRevisions = Set(allBatches.map(\.revision))
                     recordsDirty = false
                     dashboardDataRevision &+= 1
                     lastUpdated = Date()
@@ -371,69 +362,60 @@ final class MonitorEngine: ObservableObject {
             defer { merging = false }
             while true {
                 let revision = mergeRevision
-                // If dashboard needs sorted records OR a rolling day window expired on an evicted placeholder, hydrate first.
-                let prelimSnapshots = LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots
-                let prelimBatches = prelimSnapshots.flatMap(\.batches)
-                let hasPlaceholder = prelimBatches.contains(where: \.isDeferredColdPlaceholder)
-                if hasPlaceholder {
-                    let nowCheck = Date()
-                    let calCheck = Calendar.current
-                    let dayStartCheck = calCheck.dateInterval(of: .day, for: nowCheck)?.start ?? calCheck.startOfDay(for: nowCheck)
-                    let zoneMatch = (batchSummaries.dayStart == dayStartCheck && batchSummaries.zone == TimeZone.current)
-                    let placeholderExpired = !zoneMatch || prelimBatches.contains { b in
-                        guard b.isDeferredColdPlaceholder else { return false }
-                        guard let entry = batchSummaries.entries[b.revision] else { return true }
-                        return nowCheck >= entry.validUntil
+                let now = Date()
+                let current = batchSummaries.isCurrent(at: now)
+                var snapshots = LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots
+                if snapshots.contains(where: { snapshot in
+                    snapshot.batches.contains { batch in
+                        batch.isDeferredColdPlaceholder &&
+                            (isDashboardVisible || !current || batchSummaries.entries[batch.revision] == nil)
                     }
-                    if isDashboardVisible || placeholderExpired {
-                        hydrateAllColdSnapshotsIfNeeded()
-                    }
+                }) {
+                    hydrateAllColdSnapshotsIfNeeded()
+                    snapshots = LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots
                 }
 
-                let snapshots = LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots
                 let previous = recordRevisions, cachedMenu = menu, cachedSummaries = batchSummaries
                 let needBatches = isDashboardVisible, dirty = recordsDirty
-                let starts = remotes.rollingDayStarts
-                let (keys, nextBatches, batchesUpdated, running, totals, nextSummaries) = await Task.detached(priority: .utility) {
+                let (keys, nextBatches, running, result) = await Task.detached(priority: .utility) { [snapshots] in
                     autoreleasepool {
                         let batches = snapshots.flatMap(\.batches)
                         let keys = Set(batches.map(\.revision))
                         let recordsChanged = keys != previous
                         let shouldSyncBatches = needBatches && (recordsChanged || dirty)
+                            && !batches.contains(where: \.isDeferredColdPlaceholder)
                         let running = snapshots.flatMap(\.sessions)
                             .filter { $0.state.isRunning }
                             .sorted {
                                 if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
                                 return $0.id < $1.id
                             }
-                        let now = Date()
-                        let reuse = !recordsChanged && now < cachedMenu.validUntil && now >= cachedMenu.computedAt
-                            && starts == cachedMenu.rollingStarts && TimeZone.current == cachedMenu.zone
-                        let (totals, nextSummaries): (MenuTotals, BatchSummaryCache) = reuse
+                        let result = !recordsChanged && current
                             ? (cachedMenu, cachedSummaries)
-                            : Self.menuTotals(batches: batches, cache: cachedSummaries, starts: starts, now: now)
-                        return (keys, shouldSyncBatches ? batches : nil, shouldSyncBatches, running, totals, nextSummaries)
+                            : Self.menuTotals(batches: batches, cache: cachedSummaries, now: now)
+                        return (keys, shouldSyncBatches ? batches : nil, running, result)
                     }
                 }.value
                 guard revision == mergeRevision else { continue }
+                let sessionsChanged = running != activeRunningSessions
+                if sessionsChanged { activeRunningSessions = running }
+                guard let (totals, nextSummaries) = result else {
+                    if sessionsChanged { lastUpdated = Date() }
+                    return
+                }
                 let recordsChanged = keys != recordRevisions
                 recordRevisions = keys
-                if batchesUpdated {
-                    if let nextBatches { dashboardBatches = nextBatches }
+                if let nextBatches {
+                    dashboardBatches = nextBatches
                     recordsDirty = false
                     dashboardDataRevision &+= 1
                 } else if recordsChanged {
                     recordsDirty = true
                 }
-                let menuChanged = !totals.displayEquals(menu)
+                let menuChanged = totals != menu
                 menu = totals
                 batchSummaries = nextSummaries
-                var sessionsChanged = false
-                if running != activeRunningSessions {
-                    sessionsChanged = true
-                    activeRunningSessions = running
-                }
-                if batchesUpdated || sessionsChanged || menuChanged {
+                if sessionsChanged || menuChanged || nextBatches != nil {
                     lastUpdated = Date()
                 }
                 if !isDashboardVisible {
@@ -489,18 +471,13 @@ final class MonitorEngine: ObservableObject {
 
     var liveLatestTPS: Double? { activeRunningSessions.lazy.compactMap(\.latestTPS).first ?? menu.latestTPS }
 
-    nonisolated private static func menuTotals(
+    nonisolated static func menuTotals(
         batches: [RecordBatch],
         cache: BatchSummaryCache,
-        starts: [String: Date],
         now: Date
-    ) -> (MenuTotals, BatchSummaryCache) {
-        let calendar = Calendar.current
+    ) -> (MenuTotals, BatchSummaryCache)? {
+        let dayStart = Calendar.current.startOfDay(for: now)
         let zone = TimeZone.current
-        let dayInterval = calendar.dateInterval(of: .day, for: now)
-        let dayStart = dayInterval?.start ?? calendar.startOfDay(for: now)
-        let dayEnd = dayInterval?.end ?? now
-        let day = now.addingTimeInterval(-86400)
         let week = TimeRangeFilter.sevenDays.startDate(at: now)!
         let month = TimeRangeFilter.thirtyDays.startDate(at: now)!
 
@@ -510,47 +487,22 @@ final class MonitorEngine: ObservableObject {
 
         var calculator = Pricing.Calculator()
         var totals = MenuTotals()
-        totals.computedAt = now
-        totals.rollingStarts = starts
-        totals.zone = zone
-        totals.validUntil = dayEnd
-
         var weekCharge = Pricing.Charge(), monthCharge = Pricing.Charge(), allCharge = Pricing.Charge()
         var latestTPS: (date: Date, value: Double)?
 
-        let dayEpoch = day.timeIntervalSince1970
         let weekEpoch = week.timeIntervalSince1970
         let monthEpoch = month.timeIntervalSince1970
-        let pool = AIInternPool.shared
-        var hostStartByID: [UInt16: Date] = [:]
-        for (h, d) in starts {
-            let hid = pool.internHost(h)
-            if hid != 0 { hostStartByID[hid] = d }
-        }
 
         for batch in batches {
-            let firstHostID = batch.records.first?.hostID ?? 0
-            let batchHostStart = firstHostID != 0 ? hostStartByID[firstHostID] : nil
             let summary: BatchMenuSummary
-            if canReuseDateZone,
-               let cached = cache.entries[batch.revision],
-               now < cached.validUntil,
-               cached.hostStart == batchHostStart {
+            if canReuseDateZone, let cached = cache.entries[batch.revision] {
                 summary = cached
             } else {
+                // An evicted batch has no rows to count. Keep the last complete menu until hydration succeeds.
+                guard !batch.isDeferredColdPlaceholder else { return nil }
                 var computed = BatchMenuSummary()
-                computed.validUntil = dayEnd
-                computed.hostStart = batchHostStart
                 for r in batch.records {
                     let charge = calculator.charge(for: r)
-                    let hostStart = r.hostID != 0 ? hostStartByID[r.hostID] : nil
-                    let dayCutoff = hostStart?.timeIntervalSince1970 ?? dayEpoch
-                    if r.timestampEpoch >= dayCutoff {
-                        computed.day += r.totalTokens
-                        if hostStart == nil {
-                            computed.validUntil = min(computed.validUntil, Date(timeIntervalSince1970: r.timestampEpoch + 86400))
-                        }
-                    }
                     if r.timestampEpoch >= weekEpoch { computed.week += r.totalTokens; computed.weekCharge.add(charge) }
                     if r.timestampEpoch >= monthEpoch { computed.month += r.totalTokens; computed.monthCharge.add(charge) }
                     computed.allCharge.add(charge)
@@ -564,14 +516,12 @@ final class MonitorEngine: ObservableObject {
                 summary = computed
             }
             nextEntries[batch.revision] = summary
-            totals.day += summary.day
             totals.week += summary.week
             totals.month += summary.month
             totals.all += summary.all
             weekCharge.add(summary.weekCharge)
             monthCharge.add(summary.monthCharge)
             allCharge.add(summary.allCharge)
-            totals.validUntil = min(totals.validUntil, summary.validUntil)
             if let sample = summary.latestTPS {
                 if latestTPS == nil || sample.date > latestTPS!.date {
                     latestTPS = sample

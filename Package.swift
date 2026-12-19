@@ -23,6 +23,7 @@ let package = Package(
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("Carbon")
             ]
-        )
+        ),
+        .testTarget(name: "PulseTests", dependencies: ["Pulse"])
     ]
 )

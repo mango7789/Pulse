@@ -415,13 +415,17 @@ final class LocalColdFileCache {
     private var coalescedRevision = UUID()
     private var totalCachedRecordCount: Int = 0
 
-    init(name: String) {
+    init(cacheURL: URL) {
+        self.cacheURL = cacheURL
+    }
+
+    convenience init(name: String) {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true)
-        self.cacheURL = base
+        self.init(cacheURL: base
             .appendingPathComponent("Pulse", isDirectory: true)
             .appendingPathComponent("collectors", isDirectory: true)
-            .appendingPathComponent("\(name)_v1.bin")
+            .appendingPathComponent("\(name)_v1.bin"))
     }
 
     var hasResidentRows: Bool {
@@ -494,9 +498,7 @@ final class LocalColdFileCache {
         markDirty: Bool = true
     ) {
         loadIfNeeded()
-        if areRowsEvicted {
-            hydrateRowsIfNeeded()
-        }
+        guard !areRowsEvicted || hydrateRowsIfNeeded() else { return }
         if entries[path] != nil {
             compactExcluding([path])
         }
@@ -522,9 +524,7 @@ final class LocalColdFileCache {
         loadIfNeeded()
         let targetID = AIInternPool.shared.internProject(project)
         guard let existing = entries[path], existing.projectID != targetID else { return }
-        if areRowsEvicted {
-            hydrateRowsIfNeeded()
-        }
+        guard !areRowsEvicted || hydrateRowsIfNeeded() else { return }
         guard var meta = entries[path] else { return }
         meta.projectID = targetID
         entries[path] = meta
@@ -542,9 +542,7 @@ final class LocalColdFileCache {
 
     func remove(_ path: String) {
         guard entries[path] != nil else { return }
-        if areRowsEvicted {
-            hydrateRowsIfNeeded()
-        }
+        guard !areRowsEvicted || hydrateRowsIfNeeded() else { return }
         compactExcluding([path])
         rotateRevision()
         isDirty = true
@@ -562,6 +560,7 @@ final class LocalColdFileCache {
     func evictRowsForIdle() {
         guard isLoaded, !areRowsEvicted else { return }
         flushToDiskIfDirty()
+        guard !isDirty else { return }
         flatRows.removeAll(keepingCapacity: false)
         areRowsEvicted = true
     }
@@ -571,10 +570,8 @@ final class LocalColdFileCache {
         loadIfNeeded()
         guard areRowsEvicted else { return false }
         guard let data = try? Data(contentsOf: cacheURL, options: .mappedIfSafe),
-              var decoded = Self.decode(data) else {
-            areRowsEvicted = false
-            return false
-        }
+              var decoded = Self.decode(data),
+              decoded.flatRows.count == totalCachedRecordCount else { return false }
         for (path, var loaded) in decoded.entries {
             if let current = entries[path], current.stamp == loaded.stamp, loaded.projectID != current.projectID {
                 if loaded.recordCount > 0 {
@@ -599,20 +596,23 @@ final class LocalColdFileCache {
 
     private func flushToDiskIfDirty() {
         guard isDirty, !areRowsEvicted else { return }
-        isDirty = false
         let encoded = Self.encode(entries, flatRows: flatRows)
         let dir = cacheURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? encoded.write(to: cacheURL, options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try encoded.write(to: cacheURL, options: .atomic)
+            isDirty = false
+        } catch {
+            // Keep the only complete copy resident and retry on the next flush.
+            return
+        }
     }
 
     func pruneAndFlush(seen: Set<String>) {
         loadIfNeeded()
         let stale = Set(entries.keys.filter { !seen.contains($0) })
         if !stale.isEmpty {
-            if areRowsEvicted {
-                hydrateRowsIfNeeded()
-            }
+            guard !areRowsEvicted || hydrateRowsIfNeeded() else { return }
             compactExcluding(stale)
             rotateRevision()
             isDirty = true

@@ -133,14 +133,10 @@ final class RemoteSyncManager: ObservableObject {
         var changed = false
         for host in enabled {
             guard let existing = snapshots[host] else { continue }
-            let needsLoad = existing.batches.contains(where: \.isDeferredColdPlaceholder)
-            guard needsLoad, let records = try? RemoteTransport.loadRecordsFast(host) else { continue }
-            let preservedRev = existing.batches.first?.revision ?? UUID()
-            let restoredBatches = records.isEmpty
-                ? [RecordBatch]()
-                : [RecordBatch(revision: preservedRev, records: records, isDeferredColdPlaceholder: false)]
+            guard let batch = existing.batches.first, batch.isDeferredColdPlaceholder,
+                  let records = try? RemoteTransport.loadRecordsFast(host), !records.isEmpty else { continue }
             snapshots[host] = CollectorSnapshot(
-                batches: restoredBatches,
+                batches: [RecordBatch(revision: batch.revision, records: records)],
                 sessions: existing.sessions,
                 codexQuota: existing.codexQuota,
                 quotaSamples: existing.quotaSamples,
