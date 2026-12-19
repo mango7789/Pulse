@@ -21,7 +21,8 @@ final class MonitorEngine: ObservableObject {
         }
     }
 
-    @Published var allRecords: [RequestRecord] = []
+    private(set) var dashboardBatches: [RecordBatch] = []
+    @Published private(set) var dashboardDataRevision: UInt64 = 0
     @Published private(set) var activeRunningSessions = [ActiveSession]()
     @Published var codexQuota: CodexQuotaInfo? = nil
     @Published var lastUpdated: Date = Date()
@@ -121,8 +122,12 @@ final class MonitorEngine: ObservableObject {
     private var isDashboardVisible = false
     private var isPaused = false
     private var recordsDirty = false
+    private var pendingIdleEviction = false
+    private var startupGraceElapsed = false
+    private var startupEvictionWorkItem: DispatchWorkItem?
+    private var lastFullRefreshAt: Date = .distantPast
     private lazy var watcher = DirectoryWatcher { [weak self] in self?.refresh($0) }
-    private var refreshPending = Set<LocalSource>()
+    private var refreshPending = WatcherChangeSet()
     @Published private(set) var health: [CollectorHealth] = []
     private let codexCollector = CodexCollector()
     private let antigravityCollector = AntigravityCollector()
@@ -139,6 +144,21 @@ final class MonitorEngine: ObservableObject {
         remotes.onUpdate = { [weak self] in self?.mergeSnapshots() }
         refresh()
         startPolling()
+        scheduleStartupIdleEviction()
+    }
+
+    private func scheduleStartupIdleEviction() {
+        startupEvictionWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.startupGraceElapsed = true
+                guard !self.isDashboardVisible else { return }
+                self.releaseIdleDashboardMemory()
+            }
+        }
+        startupEvictionWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
     }
 
     func startPolling() {
@@ -160,35 +180,98 @@ final class MonitorEngine: ObservableObject {
         timer = t
     }
 
+    private var hasUnevictedColdMemory: Bool {
+        codexCollector.hasResidentColdMemory
+            || antigravityCollector.hasResidentColdMemory
+            || claudeCollector.hasResidentColdMemory
+            || remotes.hasResidentColdMemory
+    }
+
     func releaseIdleDashboardMemory() {
-        guard !isDashboardVisible else { return }
-        if !allRecords.isEmpty {
-            allRecords.removeAll(keepingCapacity: false)
+        startupGraceElapsed = true
+        guard !isDashboardVisible else {
+            pendingIdleEviction = false
+            return
+        }
+        if !dashboardBatches.isEmpty {
+            dashboardBatches.removeAll(keepingCapacity: false)
             recordsDirty = true
         }
+        if isRefreshing || merging {
+            pendingIdleEviction = true
+            return
+        }
+        performColdEvictionNow()
+    }
+
+    private func performColdEvictionNow() {
+        guard !isDashboardVisible, !isRefreshing, !merging else { return }
+        if !dashboardBatches.isEmpty {
+            dashboardBatches.removeAll(keepingCapacity: false)
+            recordsDirty = true
+        }
+        guard hasUnevictedColdMemory else {
+            pendingIdleEviction = false
+            return
+        }
+        // Only evict cold rows AFTER their BatchMenuSummary is safely cached in `batchSummaries`
+        let allBatches = (LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots).flatMap(\.batches)
+        guard !allBatches.isEmpty,
+              allBatches.allSatisfy({ batchSummaries.entries[$0.revision] != nil }) else {
+            return
+        }
+        pendingIdleEviction = false
+        if codexCollector.hasResidentColdMemory {
+            localSnapshots[.codex] = codexCollector.evictIdleColdMemory()
+        }
+        if antigravityCollector.hasResidentColdMemory {
+            localSnapshots[.antigravity] = antigravityCollector.evictIdleColdMemory()
+        }
+        if claudeCollector.hasResidentColdMemory {
+            localSnapshots[.claude] = claudeCollector.evictIdleColdMemory()
+        }
+        remotes.evictIdleColdMemory()
         malloc_zone_pressure_relief(nil, 0)
+    }
+
+    private func hydrateAllColdSnapshotsIfNeeded() {
+        remotes.hydrateColdMemoryIfNeeded()
+        if isRefreshing { return }
+        if let hydratedCodex = codexCollector.hydrateColdMemoryIfNeeded() {
+            localSnapshots[.codex] = hydratedCodex
+        }
+        if let hydratedAgy = antigravityCollector.hydrateColdMemoryIfNeeded() {
+            localSnapshots[.antigravity] = hydratedAgy
+        }
+        if let hydratedClaude = claudeCollector.hydrateColdMemoryIfNeeded() {
+            localSnapshots[.claude] = hydratedClaude
+        }
     }
 
     func setDashboardVisible(_ visible: Bool) {
         guard isDashboardVisible != visible else { return }
         isDashboardVisible = visible
+        if visible {
+            pendingIdleEviction = false
+            startupEvictionWorkItem?.cancel()
+        }
         schedulePollTimer()
         if visible {
             remotes.syncIfStale(minInterval: 60)
         }
-        if visible && (recordsDirty || allRecords.isEmpty) {
+        if visible && (recordsDirty || dashboardBatches.isEmpty) {
+            hydrateAllColdSnapshotsIfNeeded()
             let snapshots = LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots
             if !snapshots.isEmpty {
-                let immediate = autoreleasepool {
-                    snapshots
-                        .flatMap(\.batches)
-                        .flatMap(\.records)
-                        .sorted { $0.timestamp > $1.timestamp }
-                }
-                if !immediate.isEmpty {
-                    allRecords = immediate
+                let allBatches = snapshots.flatMap(\.batches)
+                let hasUnresolvedPlaceholder = allBatches.contains(where: \.isDeferredColdPlaceholder)
+                if !hasUnresolvedPlaceholder {
+                    dashboardBatches = allBatches
+                    recordRevisions = Set(allBatches.map(\.revision))
                     recordsDirty = false
+                    dashboardDataRevision &+= 1
                     lastUpdated = Date()
+                    return
                 }
             }
             mergeSnapshots()
@@ -198,6 +281,7 @@ final class MonitorEngine: ObservableObject {
     func setPaused(_ paused: Bool) {
         guard isPaused != paused else { return }
         isPaused = paused
+        remotes.setPaused(paused)
         if paused {
             timer?.invalidate()
             timer = nil
@@ -216,30 +300,65 @@ final class MonitorEngine: ObservableObject {
         remotes.stop()
     }
 
-    func refresh() { refresh(Set(LocalSource.allCases)) }
+    func refresh() {
+        lastFullRefreshAt = Date()
+        refresh(.allFullScan)
+    }
 
-    private func refresh(_ sources: Set<LocalSource>) {
-        guard !isRefreshing else { refreshPending.formUnion(sources); return }
+    func refreshIfStale(minInterval: TimeInterval = 45) {
+        guard Date().timeIntervalSince(lastFullRefreshAt) >= minInterval else { return }
+        refresh()
+    }
+
+    private func refresh(_ changes: WatcherChangeSet) {
+        guard !changes.isEmpty else { return }
+        guard !isRefreshing else { refreshPending.merge(changes); return }
         isRefreshing = true
+        if changes.fullScanSources.count == LocalSource.allCases.count {
+            lastFullRefreshAt = Date()
+        }
+        let sources = changes.sources
+        let codexPaths = changes.specificPaths(for: .codex)
+        let agyPaths = changes.specificPaths(for: .antigravity)
+        let claudePaths = changes.specificPaths(for: .claude)
         let codex = codexCollector, agy = antigravityCollector, claude = claudeCollector
         let cached = localSnapshots
         Task {
             let snapshots = await Task.detached(priority: .utility) {
-                var result = cached
-                if sources.contains(.codex) { result[.codex] = autoreleasepool { codex.collect() } }
-                if sources.contains(.antigravity) { result[.antigravity] = autoreleasepool { agy.collect() } }
-                if sources.contains(.claude) { result[.claude] = autoreleasepool { claude.collect() } }
-                return result
+                await withTaskGroup(of: (LocalSource, CollectorSnapshot).self) { group in
+                    if sources.contains(.codex) {
+                        group.addTask(priority: .utility) {
+                            (.codex, autoreleasepool { codex.collect(changedPaths: codexPaths) })
+                        }
+                    }
+                    if sources.contains(.antigravity) {
+                        group.addTask(priority: .utility) {
+                            (.antigravity, autoreleasepool { agy.collect(changedPaths: agyPaths) })
+                        }
+                    }
+                    if sources.contains(.claude) {
+                        group.addTask(priority: .utility) {
+                            (.claude, autoreleasepool { claude.collect(changedPaths: claudePaths) })
+                        }
+                    }
+                    var result = cached
+                    for await (src, snap) in group {
+                        result[src] = snap
+                    }
+                    return result
+                }
             }.value
             localSnapshots = snapshots
             health = LocalSource.allCases.compactMap { localSnapshots[$0] }.flatMap(\.health)
             codexQuota = localSnapshots[.codex]?.codexQuota
-            mergeSnapshots()
             isRefreshing = false
+            mergeSnapshots()
             if !refreshPending.isEmpty {
                 let pending = refreshPending
-                refreshPending.removeAll()
+                refreshPending = WatcherChangeSet()
                 refresh(pending)
+            } else if !isDashboardVisible && (pendingIdleEviction || (startupGraceElapsed && hasUnevictedColdMemory)) {
+                performColdEvictionNow()
             }
         }
     }
@@ -252,19 +371,35 @@ final class MonitorEngine: ObservableObject {
             defer { merging = false }
             while true {
                 let revision = mergeRevision
+                // If dashboard needs sorted records OR a rolling day window expired on an evicted placeholder, hydrate first.
+                let prelimSnapshots = LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots
+                let prelimBatches = prelimSnapshots.flatMap(\.batches)
+                let hasPlaceholder = prelimBatches.contains(where: \.isDeferredColdPlaceholder)
+                if hasPlaceholder {
+                    let nowCheck = Date()
+                    let calCheck = Calendar.current
+                    let dayStartCheck = calCheck.dateInterval(of: .day, for: nowCheck)?.start ?? calCheck.startOfDay(for: nowCheck)
+                    let zoneMatch = (batchSummaries.dayStart == dayStartCheck && batchSummaries.zone == TimeZone.current)
+                    let placeholderExpired = !zoneMatch || prelimBatches.contains { b in
+                        guard b.isDeferredColdPlaceholder else { return false }
+                        guard let entry = batchSummaries.entries[b.revision] else { return true }
+                        return nowCheck >= entry.validUntil
+                    }
+                    if isDashboardVisible || placeholderExpired {
+                        hydrateAllColdSnapshotsIfNeeded()
+                    }
+                }
+
                 let snapshots = LocalSource.allCases.compactMap { localSnapshots[$0] } + remotes.cachedSnapshots
                 let previous = recordRevisions, cachedMenu = menu, cachedSummaries = batchSummaries
-                let needSorted = isDashboardVisible, dirty = recordsDirty
+                let needBatches = isDashboardVisible, dirty = recordsDirty
                 let starts = remotes.rollingDayStarts
-                let (keys, updated, sortedComputed, running, totals, nextSummaries) = await Task.detached(priority: .utility) {
+                let (keys, nextBatches, batchesUpdated, running, totals, nextSummaries) = await Task.detached(priority: .utility) {
                     autoreleasepool {
                         let batches = snapshots.flatMap(\.batches)
                         let keys = Set(batches.map(\.revision))
                         let recordsChanged = keys != previous
-                        let shouldSort = needSorted && (recordsChanged || dirty)
-                        let updated: [RequestRecord]? = shouldSort
-                            ? batches.flatMap(\.records).sorted { $0.timestamp > $1.timestamp }
-                            : nil
+                        let shouldSyncBatches = needBatches && (recordsChanged || dirty)
                         let running = snapshots.flatMap(\.sessions)
                             .filter { $0.state.isRunning }
                             .sorted {
@@ -277,15 +412,16 @@ final class MonitorEngine: ObservableObject {
                         let (totals, nextSummaries): (MenuTotals, BatchSummaryCache) = reuse
                             ? (cachedMenu, cachedSummaries)
                             : Self.menuTotals(batches: batches, cache: cachedSummaries, starts: starts, now: now)
-                        return (keys, updated, shouldSort, running, totals, nextSummaries)
+                        return (keys, shouldSyncBatches ? batches : nil, shouldSyncBatches, running, totals, nextSummaries)
                     }
                 }.value
                 guard revision == mergeRevision else { continue }
                 let recordsChanged = keys != recordRevisions
                 recordRevisions = keys
-                if sortedComputed {
-                    if let updated { allRecords = updated }
+                if batchesUpdated {
+                    if let nextBatches { dashboardBatches = nextBatches }
                     recordsDirty = false
+                    dashboardDataRevision &+= 1
                 } else if recordsChanged {
                     recordsDirty = true
                 }
@@ -297,14 +433,21 @@ final class MonitorEngine: ObservableObject {
                     sessionsChanged = true
                     activeRunningSessions = running
                 }
-                if sortedComputed || sessionsChanged || menuChanged {
+                if batchesUpdated || sessionsChanged || menuChanged {
                     lastUpdated = Date()
                 }
-                if !isDashboardVisible && recordsChanged {
-                    let now = Date()
-                    if now.timeIntervalSince(lastPressureReliefAt) >= 30 {
-                        lastPressureReliefAt = now
-                        malloc_zone_pressure_relief(nil, 0)
+                if !isDashboardVisible {
+                    if !isRefreshing && (pendingIdleEviction || (startupGraceElapsed && (hasUnevictedColdMemory || !dashboardBatches.isEmpty))) {
+                        merging = false
+                        performColdEvictionNow()
+                        return
+                    }
+                    if recordsChanged {
+                        let now = Date()
+                        if now.timeIntervalSince(lastPressureReliefAt) >= 30 {
+                            lastPressureReliefAt = now
+                            malloc_zone_pressure_relief(nil, 0)
+                        }
                     }
                 }
                 return
@@ -314,17 +457,19 @@ final class MonitorEngine: ObservableObject {
 
     // MARK: - Derived State
 
-    private func records(in range: TimeRangeFilter, provider: ProviderFilter = .all) -> [RequestRecord] {
-        let start = range.startDate()
-        let remoteStarts = range == .today ? remotes.rollingDayStarts : [:]
-        return allRecords.filter { record in
-            let cutoff = record.host.flatMap { remoteStarts[$0] } ?? start
-            if let cutoff, record.timestamp < cutoff { return false }
-            return provider.includes(record.provider)
-        }
+    var dashboardRecordCount: Int {
+        dashboardBatches.reduce(0) { $0 + $1.records.count }
     }
 
-    var filteredRecords: [RequestRecord] { records(in: timeRange, provider: providerFilter) }
+    var remoteRollingStartEpochs: [UInt16: Double] {
+        let pool = AIInternPool.shared
+        var map: [UInt16: Double] = [:]
+        for (h, d) in remotes.rollingDayStarts {
+            let hid = pool.internHost(h)
+            if hid != 0 { map[hid] = d.timeIntervalSince1970 }
+        }
+        return map
+    }
 
     var menuBarEstimatedCostUSD: Double {
         switch menuBarCostRange {
@@ -373,9 +518,19 @@ final class MonitorEngine: ObservableObject {
         var weekCharge = Pricing.Charge(), monthCharge = Pricing.Charge(), allCharge = Pricing.Charge()
         var latestTPS: (date: Date, value: Double)?
 
+        let dayEpoch = day.timeIntervalSince1970
+        let weekEpoch = week.timeIntervalSince1970
+        let monthEpoch = month.timeIntervalSince1970
+        let pool = AIInternPool.shared
+        var hostStartByID: [UInt16: Date] = [:]
+        for (h, d) in starts {
+            let hid = pool.internHost(h)
+            if hid != 0 { hostStartByID[hid] = d }
+        }
+
         for batch in batches {
-            let batchHost = batch.records.first?.host
-            let batchHostStart = batchHost.flatMap { starts[$0] }
+            let firstHostID = batch.records.first?.hostID ?? 0
+            let batchHostStart = firstHostID != 0 ? hostStartByID[firstHostID] : nil
             let summary: BatchMenuSummary
             if canReuseDateZone,
                let cached = cache.entries[batch.revision],
@@ -388,15 +543,16 @@ final class MonitorEngine: ObservableObject {
                 computed.hostStart = batchHostStart
                 for r in batch.records {
                     let charge = calculator.charge(for: r)
-                    let hostStart = r.host.flatMap { starts[$0] }
-                    if r.timestamp >= (hostStart ?? day) {
+                    let hostStart = r.hostID != 0 ? hostStartByID[r.hostID] : nil
+                    let dayCutoff = hostStart?.timeIntervalSince1970 ?? dayEpoch
+                    if r.timestampEpoch >= dayCutoff {
                         computed.day += r.totalTokens
                         if hostStart == nil {
-                            computed.validUntil = min(computed.validUntil, r.timestamp.addingTimeInterval(86400))
+                            computed.validUntil = min(computed.validUntil, Date(timeIntervalSince1970: r.timestampEpoch + 86400))
                         }
                     }
-                    if r.timestamp >= week { computed.week += r.totalTokens; computed.weekCharge.add(charge) }
-                    if r.timestamp >= month { computed.month += r.totalTokens; computed.monthCharge.add(charge) }
+                    if r.timestampEpoch >= weekEpoch { computed.week += r.totalTokens; computed.weekCharge.add(charge) }
+                    if r.timestampEpoch >= monthEpoch { computed.month += r.totalTokens; computed.monthCharge.add(charge) }
                     computed.allCharge.add(charge)
                     computed.all += r.totalTokens
                     if let sample = r.measuredTPS {

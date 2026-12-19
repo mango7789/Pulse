@@ -191,6 +191,9 @@ final class PulseConfigStore {
 
     let configURL: URL
     private(set) var config: PulseConfig
+    /// Suspends all disk writes during headless `--capture-previews` runs so temporary preview flags
+    /// (such as `--appearance dark`) never overwrite or touch `~/.config/pulse/config.json`.
+    var isPersistenceSuspended: Bool = false
     private var lastKnownMTime: (sec: Int, nsec: Int)?
     private var pendingSaveWorkItem: DispatchWorkItem?
 
@@ -210,12 +213,14 @@ final class PulseConfigStore {
         mutate(&next)
         guard next != config else { return }
         config = next
+        guard !isPersistenceSuspended else { return }
         scheduleSave()
     }
 
     func flushNow() {
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
+        guard !isPersistenceSuspended else { return }
         writeAtomicallyNow()
     }
 

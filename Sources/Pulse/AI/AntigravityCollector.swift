@@ -1,7 +1,8 @@
 import Foundation
 
 /// Incrementally collects Gemini/Antigravity request metrics and live running state
-/// with zero-dictionary streaming JSON decoding and string interning for minimal heap footprint.
+/// with zero-seek header gating, coalesced cold-file caching, on-demand idle row unloading,
+/// and targeted single-file streaming updates.
 final class AntigravityCollector: @unchecked Sendable {
     private struct DataSource {
         let rootPath: String
@@ -12,9 +13,9 @@ final class AntigravityCollector: @unchecked Sendable {
 
     private struct ConversationRow {
         let id: String
-        let status: String
-        let lastModified: Date
-        let project: Project
+        let isRunningStatus: Bool
+        let lastModifiedEpoch: Double
+        let projectID: UInt32
     }
 
     private struct ConversationSummarySnapshot {
@@ -46,6 +47,17 @@ final class AntigravityCollector: @unchecked Sendable {
         init(_ date: Date) { lastStepAt = date }
     }
 
+    private struct KnownConversationMeta {
+        let sourceName: String
+        let idPrefix: String
+        let cid: String
+        let isSubagent: Bool
+        let hasDirectRow: Bool
+        let isDirectRunning: Bool
+        let directLastModifiedEpoch: Double
+        let projectID: UInt32
+    }
+
     private static let plannerMarker = Data("\"PLANNER_RESPONSE\"".utf8)
     private static let createdAtMarker = Data("\"created_at\":".utf8)
     private static let unassignedProject = Project(
@@ -59,6 +71,7 @@ final class AntigravityCollector: @unchecked Sendable {
     private let configProjectsDir: String
     private let t3AntigravityProvidersDir: String
     private let tails = JSONLTails<Transcript>()
+    private let coldCache = LocalColdFileCache(name: "antigravity")
     private var trackers = [String: HealthTracker]()
     private var databases = [String: SQLiteQueryCache<ConversationSummarySnapshot>]()
     private let brainListings = DirectoryListings<[String]>()
@@ -67,9 +80,17 @@ final class AntigravityCollector: @unchecked Sendable {
     private var projects = [String: Project]()
     private var internedStrings = [String: String]()
 
+    // Incremental single-file state
+    private var hasCompletedInitialScan = false
+    private var metaByTranscriptPath = [String: KnownConversationMeta]()
+    private var activeBatchesByPath = [String: RecordBatch]()
+    private var activeSessionsByID = [String: ActiveSession]()
+    private var lastHealthSnapshot = [CollectorHealth]()
+
     private func intern(_ s: String) -> String {
+        if s.utf8.count <= 15 { return s }
         if let existing = internedStrings[s] { return existing }
-        if internedStrings.count >= 256 { internedStrings.removeAll(keepingCapacity: true) }
+        if internedStrings.count >= 512 { internedStrings.removeAll(keepingCapacity: true) }
         internedStrings[s] = s
         return s
     }
@@ -90,6 +111,23 @@ final class AntigravityCollector: @unchecked Sendable {
             DataSource(rootPath: (geminiDir as NSString).appendingPathComponent("antigravity-ide"), sourceName: "Antigravity IDE", idPrefix: "Antigravity IDE", extraConfigProjectsDir: nil),
             DataSource(rootPath: (geminiDir as NSString).appendingPathComponent("antigravity-cli"), sourceName: "Antigravity CLI", idPrefix: "Antigravity CLI", extraConfigProjectsDir: nil)
         ]
+    }
+
+    var hasResidentColdMemory: Bool {
+        coldCache.hasResidentRows
+    }
+
+    @discardableResult
+    func evictIdleColdMemory() -> CollectorSnapshot {
+        coldCache.evictRowsForIdle()
+        internedStrings.removeAll(keepingCapacity: false)
+        projects.removeAll(keepingCapacity: false)
+        return assembleSnapshot()
+    }
+
+    func hydrateColdMemoryIfNeeded() -> CollectorSnapshot? {
+        guard coldCache.hydrateRowsIfNeeded() else { return nil }
+        return assembleSnapshot()
     }
 
     private func discoverSources() -> [DataSource] {
@@ -115,20 +153,46 @@ final class AntigravityCollector: @unchecked Sendable {
         return result
     }
 
-    func collect() -> CollectorSnapshot {
+    func collect(changedPaths: Set<String>? = nil) -> CollectorSnapshot {
+        coldCache.loadIfNeeded()
+
+        if hasCompletedInitialScan,
+           let targets = changedPaths,
+           !targets.isEmpty,
+           targets.allSatisfy({ metaByTranscriptPath[$0] != nil }) {
+            let now = Date()
+            let pool = AIInternPool.shared
+            for path in targets {
+                guard let meta = metaByTranscriptPath[path] else { continue }
+                let log = tracker(meta.sourceName + " 日志")
+                _ = processTranscript(
+                    transcriptPath: path,
+                    meta: meta,
+                    now: now,
+                    pool: pool,
+                    log: log
+                )
+            }
+            return assembleSnapshot()
+        }
+
         let fm = FileManager.default
-        var batches = [RecordBatch]()
-        var runningSessions: [ActiveSession] = []
         var seenFiles = Set<String>()
+        var activeTailFiles = Set<String>()
+        metaByTranscriptPath.removeAll(keepingCapacity: true)
+        activeBatchesByPath.removeAll(keepingCapacity: true)
+        activeSessionsByID.removeAll(keepingCapacity: true)
+
         let sources = discoverSources()
         let baseConfigProjects = loadConfigProjects(from: configProjectsDir)
+        let pool = AIInternPool.shared
 
         var health = [CollectorHealth]()
         for source in sources {
             let log = tracker(source.sourceName + " 日志")
             log.begin()
-            let beforeBatches = batches.count
-            defer { health.append(log.finish(hasData: batches.count > beforeBatches)) }
+            var sourceHasData = false
+            defer { health.append(log.finish(hasData: sourceHasData)) }
 
             var configProjects = baseConfigProjects
             if let extraDir = source.extraConfigProjectsDir {
@@ -173,56 +237,191 @@ final class AntigravityCollector: @unchecked Sendable {
                 let isSubagent = parentByChild[cid] != nil
                 let directRow = rowById[cid]
                 let inheritedRow = isSubagent ? rootRow(for: cid) : directRow
-                let project = inheritedRow?.project ?? Self.unassignedProject
+                let projectID = inheritedRow?.projectID ?? pool.internProject(Self.unassignedProject)
 
+                let meta = KnownConversationMeta(
+                    sourceName: source.sourceName,
+                    idPrefix: source.idPrefix,
+                    cid: cid,
+                    isSubagent: isSubagent,
+                    hasDirectRow: directRow != nil,
+                    isDirectRunning: directRow?.isRunningStatus ?? false,
+                    directLastModifiedEpoch: directRow?.lastModifiedEpoch ?? -1,
+                    projectID: projectID
+                )
+                metaByTranscriptPath[transcriptPath] = meta
                 seenFiles.insert(transcriptPath)
-                let parsed = log.read(transcriptPath, optional: true) {
-                    try tails.read(transcriptPath, initial: Transcript.init) { t, line, modified in
-                        self.consume(line, transcript: t, modified: modified, project: project)
-                    }
-                }
 
-                if let parsed {
-                    if parsed.history.rows.first.map({ $0.project != project }) == true {
-                        for index in parsed.history.rows.indices {
-                            parsed.history.rows[index].project = project
-                        }
-                    }
-                    if let batch = parsed.history.batch() { batches.append(batch) }
-                }
-
-                if isSubagent { continue }
-                let updatedAt = max(directRow?.lastModified ?? .distantPast, parsed?.lastStepAt ?? .distantPast)
-                if updatedAt == .distantPast { continue }
-
-                let status = directRow?.status ?? ""
-                let age = now.timeIntervalSince(updatedAt)
-                let isRunning = (status == "CASCADE_RUN_STATUS_RUNNING" && age < 1800)
-                    || (directRow == nil && parsed != nil && age < 45)
-
-                if isRunning {
-                    let latestModel = parsed?.latestModel ?? "gemini"
-                    runningSessions.append(ActiveSession(
-                        id: "\(source.idPrefix)::\(cid)",
-                        provider: Self.inferProvider(for: latestModel),
-                        sourceApp: source.sourceName,
-                        title: "",
-                        model: latestModel,
-                        state: .running(detail: "运行中"),
-                        updatedAt: updatedAt,
-                        totalTokens: parsed?.totalTokens ?? 0,
-                        latestTPS: parsed?.latestTPS,
-                        project: project
-                    ))
-                }
+                let (isActiveTail, hadRecords) = processTranscript(
+                    transcriptPath: transcriptPath,
+                    meta: meta,
+                    now: now,
+                    pool: pool,
+                    log: log
+                )
+                if hadRecords { sourceHasData = true }
+                if isActiveTail { activeTailFiles.insert(transcriptPath) }
             }
         }
 
         brainListings.finish()
         t3ProviderListings.finish()
         configProjectListings.finish()
-        tails.prune(seenFiles)
-        return CollectorSnapshot(batches: batches, sessions: runningSessions, health: health)
+        tails.prune(activeTailFiles)
+        coldCache.pruneAndFlush(seen: seenFiles)
+        hasCompletedInitialScan = true
+        lastHealthSnapshot = health
+        return assembleSnapshot()
+    }
+
+    private func processTranscript(
+        transcriptPath: String,
+        meta: KnownConversationMeta,
+        now: Date,
+        pool: AIInternPool,
+        log: HealthTracker
+    ) -> (isActiveTail: Bool, hadRecords: Bool) {
+        let targetProjectID = meta.projectID
+        let targetProject = pool.project(for: targetProjectID)
+        let stamp = log.read(transcriptPath, optional: true) { try FileStamp(transcriptPath) }
+
+        var isActiveTail = false
+        var hadRecords = false
+        var hasParsedFile = false
+        var parsedLastStepAt: Date = .distantPast
+        var parsedLatestModel = "gemini"
+        var parsedTotalTokens = 0
+        var parsedLatestTPS: Double? = nil
+
+        if let stamp {
+            if let settled = coldCache.lookup(transcriptPath, stamp: stamp) {
+                if settled.projectID != targetProjectID {
+                    coldCache.updateProjectIfNeeded(path: transcriptPath, project: targetProject)
+                }
+                hadRecords = settled.recordCount > 0
+                hasParsedFile = true
+                parsedLastStepAt = settled.lastStepAt
+                parsedLatestModel = settled.latestModel
+                parsedTotalTokens = settled.totalTokens
+                parsedLatestTPS = settled.latestTPS
+                activeBatchesByPath.removeValue(forKey: transcriptPath)
+            } else {
+                coldCache.remove(transcriptPath)
+                let parsed = log.read(transcriptPath, optional: true) {
+                    try tails.read(
+                        transcriptPath,
+                        stamp: stamp,
+                        initial: Transcript.init,
+                        shouldConsumeFullLine: { header, t, modified in
+                            Self.shouldConsumeLine(header: header, transcript: t, modified: modified)
+                        },
+                        consume: { t, line, modified in
+                            self.consumePlannerLine(line, transcript: t, modified: modified, projectID: targetProjectID)
+                        }
+                    )
+                }
+                if let parsed {
+                    hasParsedFile = true
+                    hadRecords = !parsed.history.rows.isEmpty
+                    parsedLastStepAt = parsed.lastStepAt
+                    parsedLatestModel = parsed.latestModel
+                    parsedTotalTokens = parsed.totalTokens
+                    parsedLatestTPS = parsed.latestTPS
+
+                    if parsed.history.rows.first.map({ $0.projectID != targetProjectID }) == true
+                        || parsed.history.rows.last.map({ $0.projectID != targetProjectID }) == true {
+                        for index in parsed.history.rows.indices {
+                            parsed.history.rows[index].projectID = targetProjectID
+                        }
+                    }
+
+                    let directMod = meta.hasDirectRow ? Date(timeIntervalSince1970: meta.directLastModifiedEpoch) : .distantPast
+                    let updatedCheck = max(directMod, parsed.lastStepAt)
+                    let ageCheck = now.timeIntervalSince(updatedCheck)
+                    let mightBeRunning = (meta.isDirectRunning && ageCheck < 1800)
+                        || (!meta.hasDirectRow && ageCheck < 45)
+
+                    if !mightBeRunning
+                        && now.timeIntervalSince(stamp.modified) >= 600
+                        && tails.settledEntry(transcriptPath) != nil {
+                        parsed.pendingRecord = nil
+                        coldCache.storeEntry(
+                            transcriptPath,
+                            stamp: stamp,
+                            latestModel: parsed.latestModel,
+                            totalTokens: parsed.totalTokens,
+                            latestTPS: parsed.latestTPS,
+                            lastStepAt: parsed.lastStepAt,
+                            project: targetProject,
+                            rows: parsed.history.rows
+                        )
+                        tails.remove(transcriptPath)
+                        activeBatchesByPath.removeValue(forKey: transcriptPath)
+                    } else {
+                        isActiveTail = true
+                        if let batch = parsed.history.batch() {
+                            activeBatchesByPath[transcriptPath] = batch
+                        } else {
+                            activeBatchesByPath.removeValue(forKey: transcriptPath)
+                        }
+                    }
+                } else {
+                    activeBatchesByPath.removeValue(forKey: transcriptPath)
+                }
+            }
+        } else {
+            activeBatchesByPath.removeValue(forKey: transcriptPath)
+        }
+
+        let sessionKey = "\(meta.idPrefix)::\(meta.cid)"
+        if meta.isSubagent {
+            activeSessionsByID.removeValue(forKey: sessionKey)
+            return (isActiveTail, hadRecords)
+        }
+
+        let directMod = meta.hasDirectRow ? Date(timeIntervalSince1970: meta.directLastModifiedEpoch) : .distantPast
+        let updatedAt = max(directMod, parsedLastStepAt)
+        if updatedAt == .distantPast {
+            activeSessionsByID.removeValue(forKey: sessionKey)
+            return (isActiveTail, hadRecords)
+        }
+
+        let age = now.timeIntervalSince(updatedAt)
+        let isRunning = (meta.isDirectRunning && age < 1800)
+            || (!meta.hasDirectRow && hasParsedFile && age < 45)
+
+        if isRunning {
+            activeSessionsByID[sessionKey] = ActiveSession(
+                id: sessionKey,
+                provider: Self.inferProvider(for: parsedLatestModel),
+                sourceApp: meta.sourceName,
+                title: "",
+                model: parsedLatestModel,
+                state: .running(detail: "运行中"),
+                updatedAt: updatedAt,
+                totalTokens: parsedTotalTokens,
+                latestTPS: parsedLatestTPS,
+                project: targetProject
+            )
+        } else {
+            activeSessionsByID.removeValue(forKey: sessionKey)
+        }
+
+        return (isActiveTail, hadRecords)
+    }
+
+    private func assembleSnapshot() -> CollectorSnapshot {
+        var batches = [RecordBatch]()
+        batches.reserveCapacity(1 + activeBatchesByPath.count)
+        if let coldBatch = coldCache.coalescedBatch() {
+            batches.append(coldBatch)
+        }
+        batches.append(contentsOf: activeBatchesByPath.values)
+        return CollectorSnapshot(
+            batches: batches,
+            sessions: Array(activeSessionsByID.values),
+            health: lastHealthSnapshot
+        )
     }
 
     private func loadConfigProjects(from dir: String) -> [String: ConfigProjectMeta] {
@@ -325,6 +524,7 @@ final class AntigravityCollector: @unchecked Sendable {
             }
 
             var resolvedByProjectKey: [String: Project] = [:]
+            let internPool = AIInternPool.shared
             let mapped = rawRows.map { r in
                 let ws = workspace(r.workspaceRaw)
                 let resolvedProject: Project
@@ -344,9 +544,9 @@ final class AntigravityCollector: @unchecked Sendable {
                 }
                 return ConversationRow(
                     id: r.id,
-                    status: r.status,
-                    lastModified: r.lastModified,
-                    project: resolvedProject
+                    isRunningStatus: r.status == "CASCADE_RUN_STATUS_RUNNING",
+                    lastModifiedEpoch: r.lastModified.timeIntervalSince1970,
+                    projectID: internPool.internProject(resolvedProject)
                 )
             }
             return ConversationSummarySnapshot(rows: mapped, parentByChild: parentByChild)
@@ -368,53 +568,51 @@ final class AntigravityCollector: @unchecked Sendable {
         return p
     }
 
-    /// Fast header-slice timestamp extraction (never touches multi-KB tool output bodies).
-    private static func extractHeaderTimestamp(from line: Data) -> Date? {
-        let head = line.prefix(320)
-        guard let keyRange = head.range(of: createdAtMarker) else { return nil }
+    private static func extractHeaderTimestamp(from head: Data) -> Date? {
+        let slice = head.prefix(320)
+        guard let keyRange = slice.range(of: createdAtMarker) else { return nil }
         var idx = keyRange.upperBound
-        let end = head.endIndex
-        while idx < end && (head[idx] == 0x20 || head[idx] == 0x09) { idx += 1 }
-        guard idx < end && head[idx] == 0x22 else { return nil } // opening '"'
+        let end = slice.endIndex
+        while idx < end && (slice[idx] == 0x20 || slice[idx] == 0x09) { idx += 1 }
+        guard idx < end && slice[idx] == 0x22 else { return nil }
         idx += 1
         let start = idx
-        while idx < end && head[idx] != 0x22 { idx += 1 }
-        guard idx > start, let iso = String(data: head[start..<idx], encoding: .utf8) else { return nil }
-        return AIFormatters.parseISO8601(iso)
+        while idx < end && slice[idx] != 0x22 { idx += 1 }
+        guard idx > start else { return nil }
+        return AIFormatters.parseISO8601Data(slice[start..<idx])
     }
 
-    private func consume(_ line: Data, transcript t: Transcript, modified: Date, project: Project) {
-        let head = line.prefix(280)
-        let isPlannerCandidate = head.range(of: Self.plannerMarker) != nil
-
-        // Fast path: 90%+ of lines are GENERIC/USER_INPUT; skip huge JSON bodies with 0 allocations!
-        if !isPlannerCandidate {
-            if let index = t.pendingRecord {
-                if let date = Self.extractHeaderTimestamp(from: line) {
-                    let dt = date.timeIntervalSince(t.history.rows[index].timestamp)
-                    let output = t.history.rows[index].outputTokens
-                    if (0.2...180).contains(dt), output > 0 {
-                        let rate = Double(output) / dt
-                        if (0.5...1500).contains(rate) {
-                            t.history.rows[index].tps = rate
-                            t.latestTPS = rate
-                        }
-                    }
-                    t.lastStepAt = date
-                } else {
-                    t.lastStepAt = modified
-                }
-                t.pendingRecord = nil
-            } else {
-                t.lastStepAt = Self.extractHeaderTimestamp(from: line) ?? modified
-            }
-            return
+    private static func shouldConsumeLine(header: Data, transcript t: Transcript, modified: Date) -> Bool {
+        if header.prefix(280).range(of: plannerMarker) != nil {
+            return true
         }
+        if let index = t.pendingRecord {
+            if let date = extractHeaderTimestamp(from: header) {
+                let dt = date.timeIntervalSince1970 - t.history.rows[index].timestampEpoch
+                let output = t.history.rows[index].outputTokens
+                if (0.2...180).contains(dt), output > 0 {
+                    let rate = Double(output) / dt
+                    if (0.5...1500).contains(rate) {
+                        t.history.rows[index].tps = rate
+                        t.latestTPS = rate
+                    }
+                }
+                t.lastStepAt = date
+            } else {
+                t.lastStepAt = modified
+            }
+            t.pendingRecord = nil
+        } else {
+            t.lastStepAt = extractHeaderTimestamp(from: header) ?? modified
+        }
+        return false
+    }
 
+    private func consumePlannerLine(_ line: Data, transcript t: Transcript, modified: Date, projectID: UInt32) {
         guard let env = try? decoder.decode(PlannerLineEnvelope.self, from: line) else { return }
         let date = env.created_at.flatMap(AIFormatters.parseISO8601)
         if let index = t.pendingRecord, let date {
-            let dt = date.timeIntervalSince(t.history.rows[index].timestamp)
+            let dt = date.timeIntervalSince1970 - t.history.rows[index].timestampEpoch
             let output = t.history.rows[index].outputTokens
             if (0.2...180).contains(dt), output > 0 {
                 let rate = Double(output) / dt
@@ -438,15 +636,17 @@ final class AntigravityCollector: @unchecked Sendable {
         }
         t.totalTokens += input + output
         if date != nil { t.pendingRecord = t.history.rows.count }
+        let modelID = AIInternPool.shared.internModel(t.latestModel)
         t.history.rows.append(RequestRecord(
             provider: Self.inferProvider(for: t.latestModel),
-            model: t.latestModel,
-            timestamp: t.lastStepAt,
+            modelID: modelID,
+            timestampEpoch: t.lastStepAt.timeIntervalSince1970,
             inputTokens: input,
             cachedTokens: cached,
             outputTokens: output,
-            tps: nil,
-            project: project
+            tpsRaw: -1,
+            hostID: 0,
+            projectID: projectID
         ))
     }
 

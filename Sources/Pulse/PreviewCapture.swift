@@ -89,9 +89,22 @@ enum PreviewCaptureRunner {
     private static var activeEngine: MonitorEngine?
 
     static func run(args: [String]) -> Never {
+        // Freeze config & UserDefaults persistence before touching any @Published settings so
+        // preview flags (like `--appearance dark`) can NEVER overwrite the user's real config.
+        PulseConfigStore.shared.isPersistenceSuspended = true
+
         let opts = Options.parse(args)
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            let cwd = FileManager.default.currentDirectoryPath
+            let icns = (cwd as NSString).appendingPathComponent("Pulse.app/Contents/Resources/AppIcon.icns")
+            let png = (cwd as NSString).appendingPathComponent("assets/icon.png")
+            if let img = NSImage(contentsOfFile: icns) ?? NSImage(contentsOfFile: png) {
+                app.applicationIconImage = img
+            }
+        }
 
         try? FileManager.default.createDirectory(at: opts.outputDir, withIntermediateDirectories: true)
 
@@ -99,23 +112,6 @@ enum PreviewCaptureRunner {
         let aiEngine = MonitorEngine()
         activeMonitor = monitor
         activeEngine = aiEngine
-
-        // Snapshot user preferences so preview capture never pollutes live settings.
-        let savedTab = monitor.activeTab
-        let savedSettings = monitor.isSettingsExpanded
-        let savedAppearance = monitor.appearanceMode
-        let savedInterval = monitor.refreshInterval
-        let savedProvider = aiEngine.providerFilter
-        let savedRange = aiEngine.timeRange
-
-        let restorePreferences = {
-            monitor.activeTab = savedTab
-            monitor.isSettingsExpanded = savedSettings
-            monitor.appearanceMode = savedAppearance
-            monitor.refreshInterval = savedInterval
-            aiEngine.providerFilter = savedProvider
-            aiEngine.timeRange = savedRange
-        }
 
         monitor.appearanceMode = opts.appearance
         monitor.isSettingsExpanded = opts.showSettings
@@ -129,7 +125,6 @@ enum PreviewCaptureRunner {
 
         monitor.start()
         monitor.setPopoverOpen(true)
-        aiEngine.startPolling()
         aiEngine.setDashboardVisible(true)
 
         let rootView = PopoverView(monitor: monitor, aiEngine: aiEngine)
@@ -156,7 +151,6 @@ enum PreviewCaptureRunner {
             monitor.stop()
             aiEngine.setDashboardVisible(false)
             aiEngine.stopPolling()
-            restorePreferences()
             activeWindow?.orderOut(nil)
             activeWindow = nil
             exit(code)

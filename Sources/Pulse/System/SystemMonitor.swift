@@ -324,13 +324,13 @@ private final class SamplingBackend: @unchecked Sendable {
             }
 
             var sampledTemp: Double? = nil
-            if activeMetrics.contains(.power) || shouldCheckAlerts {
+            if activeMetrics.contains(.power) {
                 let pt = thermalCollector.sampleMenuBarPowerAndTemp()
-                if activeMetrics.contains(.power) {
-                    reading.systemWatts = pt.watts
-                    reading.cpuCelsius = pt.cpuCelsius
-                }
+                reading.systemWatts = pt.watts
+                reading.cpuCelsius = pt.cpuCelsius
                 sampledTemp = pt.cpuCelsius.map(Double.init)
+            } else if shouldCheckAlerts {
+                sampledTemp = thermalCollector.sampleCPUTempOnly()
             }
 
             var sampledBat: (percent: Int, isCharging: Bool, isPluggedIn: Bool)? = nil
@@ -381,7 +381,9 @@ final class SystemMonitor: ObservableObject {
     @Published var activeTab: Int { // 0: System, 1: Models
         didSet {
             guard oldValue != activeTab else { return }
-            UserDefaults.standard.set(activeTab, forKey: Self.activeTabDefaultsKey)
+            if !PulseConfigStore.shared.isPersistenceSuspended {
+                UserDefaults.standard.set(activeTab, forKey: Self.activeTabDefaultsKey)
+            }
             backend.setPopoverOpen(isPopoverCurrentlyOpen && activeTab == 0)
         }
     }

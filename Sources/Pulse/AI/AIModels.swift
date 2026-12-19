@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum AIProvider: String, CaseIterable, Identifiable, Sendable {
@@ -56,19 +57,16 @@ enum SessionActivityState: Equatable, Sendable {
 }
 
 struct RequestRecord: Sendable {
-    let model: String
-    let timestamp: Date
+    let timestampEpoch: Double
     let inputTokens: Int
     let cachedTokens: Int
     let outputTokens: Int
-    var host: String?
-    var project: Project
-    private var billableCachedRaw: Int = -1
-    private var lastTPSEpoch: Double = 0
     private var tpsRaw: Float
-    private var lastTPSValueRaw: Float = 0
     private var requestCountRaw: Int32 = 1
-    private var measuredCountRaw: Int32 = 0
+    let modelID: UInt32
+    var projectID: UInt32
+    private var extraID: UInt32 = 0
+    var hostID: UInt16
     let provider: AIProvider
     var isDetail: Bool = true
 
@@ -83,16 +81,54 @@ struct RequestRecord: Sendable {
         host: String? = nil,
         project: Project = .unknown
     ) {
+        let pool = AIInternPool.shared
         self.provider = provider
-        self.model = model
-        self.timestamp = timestamp
+        self.modelID = pool.internModel(model)
+        self.timestampEpoch = timestamp.timeIntervalSince1970
         self.inputTokens = inputTokens
         self.cachedTokens = cachedTokens
         self.outputTokens = outputTokens
         self.tpsRaw = tps.map(Float.init) ?? -1
-        self.host = host
-        self.project = project
+        self.hostID = pool.internHost(host)
+        self.projectID = pool.internProject(project)
     }
+
+    init(
+        provider: AIProvider,
+        modelID: UInt32,
+        timestampEpoch: Double,
+        inputTokens: Int,
+        cachedTokens: Int,
+        outputTokens: Int,
+        tpsRaw: Float,
+        hostID: UInt16 = 0,
+        projectID: UInt32 = 0
+    ) {
+        self.provider = provider
+        self.modelID = modelID
+        self.timestampEpoch = timestampEpoch
+        self.inputTokens = inputTokens
+        self.cachedTokens = cachedTokens
+        self.outputTokens = outputTokens
+        self.tpsRaw = tpsRaw
+        self.hostID = hostID
+        self.projectID = projectID
+    }
+
+    var model: String { AIInternPool.shared.model(for: modelID) }
+    var timestamp: Date { Date(timeIntervalSince1970: timestampEpoch) }
+
+    var host: String? {
+        get { AIInternPool.shared.host(for: hostID) }
+        set { hostID = AIInternPool.shared.internHost(newValue) }
+    }
+
+    var project: Project {
+        get { AIInternPool.shared.project(for: projectID) }
+        set { projectID = AIInternPool.shared.internProject(newValue) }
+    }
+
+    var rawTPS: Float { tpsRaw }
 
     var tps: Double? {
         get { tpsRaw >= 0 ? Double(tpsRaw) : nil }
@@ -105,25 +141,47 @@ struct RequestRecord: Sendable {
     }
 
     var measuredRequestCount: Int? {
-        get { measuredCountRaw > 0 ? Int(measuredCountRaw) : nil }
-        set { measuredCountRaw = Int32(clamping: newValue ?? 0) }
+        get {
+            guard extraID != 0 else { return nil }
+            let c = AIInternPool.shared.extra(for: extraID).measuredCount
+            return c > 0 ? Int(c) : nil
+        }
+        set {
+            var cur = extraID != 0 ? AIInternPool.shared.extra(for: extraID) : RemoteBucketExtra()
+            cur.measuredCount = Int32(clamping: newValue ?? 0)
+            extraID = AIInternPool.shared.internExtra(cur)
+        }
     }
 
     var billableCachedTokens: Int? {
-        get { billableCachedRaw >= 0 ? billableCachedRaw : nil }
-        set { billableCachedRaw = newValue ?? -1 }
+        get {
+            guard extraID != 0 else { return nil }
+            let v = AIInternPool.shared.extra(for: extraID).billableCached
+            return v >= 0 ? v : nil
+        }
+        set {
+            var cur = extraID != 0 ? AIInternPool.shared.extra(for: extraID) : RemoteBucketExtra()
+            cur.billableCached = newValue ?? -1
+            extraID = AIInternPool.shared.internExtra(cur)
+        }
     }
 
     var lastMeasuredTPS: (date: Date, value: Double)? {
-        get { lastTPSEpoch > 0 ? (Date(timeIntervalSince1970: lastTPSEpoch), Double(lastTPSValueRaw)) : nil }
+        get {
+            guard extraID != 0 else { return nil }
+            let ext = AIInternPool.shared.extra(for: extraID)
+            return ext.lastTPSEpoch > 0 ? (Date(timeIntervalSince1970: ext.lastTPSEpoch), Double(ext.lastTPSValue)) : nil
+        }
         set {
+            var cur = extraID != 0 ? AIInternPool.shared.extra(for: extraID) : RemoteBucketExtra()
             if let nv = newValue {
-                lastTPSEpoch = nv.date.timeIntervalSince1970
-                lastTPSValueRaw = Float(nv.value)
+                cur.lastTPSEpoch = nv.date.timeIntervalSince1970
+                cur.lastTPSValue = Float(nv.value)
             } else {
-                lastTPSEpoch = 0
-                lastTPSValueRaw = 0
+                cur.lastTPSEpoch = 0
+                cur.lastTPSValue = 0
             }
+            extraID = AIInternPool.shared.internExtra(cur)
         }
     }
 
@@ -136,6 +194,126 @@ struct RequestRecord: Sendable {
 
     var measuredTPS: (date: Date, value: Double)? {
         isDetail ? tps.map { (timestamp, $0) } : lastMeasuredTPS
+    }
+}
+
+struct RemoteBucketExtra: Hashable, Sendable {
+    var billableCached: Int = -1
+    var lastTPSEpoch: Double = 0
+    var lastTPSValue: Float = 0
+    var measuredCount: Int32 = 0
+
+    var isDefault: Bool {
+        billableCached < 0 && lastTPSEpoch <= 0 && measuredCount <= 0
+    }
+}
+
+/// Thread-safe global interning tables so `RequestRecord` stays a 56-byte zero-ARC trivial value type.
+final class AIInternPool: @unchecked Sendable {
+    static let shared = AIInternPool()
+
+    private let lock: UnsafeMutablePointer<os_unfair_lock_s>
+    private var models: [String] = [""]
+    private var modelToID: [String: UInt32] = ["": 0]
+
+    private var hosts: [String?] = [nil]
+    private var hostToID: [String: UInt16] = [:]
+
+    private var projects: [Project] = [.unknown]
+    private var projectToID: [Project: UInt32] = [.unknown: 0]
+
+    private var extras: [RemoteBucketExtra] = [RemoteBucketExtra()]
+    private var extraToID: [RemoteBucketExtra: UInt32] = [RemoteBucketExtra(): 0]
+
+    private init() {
+        lock = .allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock_s())
+    }
+
+    deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
+    }
+
+    func internModel(_ raw: String) -> UInt32 {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        if let id = modelToID[raw] { return id }
+        let id = UInt32(models.count)
+        models.append(raw)
+        modelToID[raw] = id
+        return id
+    }
+
+    func model(for id: UInt32) -> String {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        let idx = Int(id)
+        return idx < models.count ? models[idx] : ""
+    }
+
+    func internHost(_ raw: String?) -> UInt16 {
+        guard let raw, !raw.isEmpty else { return 0 }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        if let id = hostToID[raw] { return id }
+        guard hosts.count < Int(UInt16.max) else { return 0 }
+        let id = UInt16(hosts.count)
+        hosts.append(raw)
+        hostToID[raw] = id
+        return id
+    }
+
+    func host(for id: UInt16) -> String? {
+        guard id != 0 else { return nil }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        let idx = Int(id)
+        return idx < hosts.count ? hosts[idx] : nil
+    }
+
+    func internProject(_ proj: Project) -> UInt32 {
+        if proj.projectPath == nil && (proj.customName == nil || proj.customName?.isEmpty == true) {
+            return 0
+        }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        if let id = projectToID[proj] { return id }
+        let id = UInt32(projects.count)
+        projects.append(proj)
+        projectToID[proj] = id
+        return id
+    }
+
+    func project(for id: UInt32) -> Project {
+        guard id != 0 else { return .unknown }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        let idx = Int(id)
+        return idx < projects.count ? projects[idx] : .unknown
+    }
+
+    func internExtra(_ extra: RemoteBucketExtra) -> UInt32 {
+        if extra.isDefault { return 0 }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        if let id = extraToID[extra] { return id }
+        if extras.count >= 65_536 {
+            extras = [RemoteBucketExtra()]
+            extraToID = [RemoteBucketExtra(): 0]
+        }
+        let id = UInt32(extras.count)
+        extras.append(extra)
+        extraToID[extra] = id
+        return id
+    }
+
+    func extra(for id: UInt32) -> RemoteBucketExtra {
+        guard id != 0 else { return RemoteBucketExtra() }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        let idx = Int(id)
+        return idx < extras.count ? extras[idx] : RemoteBucketExtra()
     }
 }
 
@@ -341,15 +519,16 @@ enum Pricing {
     }
 
     struct Calculator {
-        private var known = [String: Rates]()
-        private var unpriced = Set<String>()
+        private var known = [UInt32: Rates]()
+        private var unpriced = Set<UInt32>()
 
         mutating func charge(for record: RequestRecord) -> Charge {
+            let mid = record.modelID
             let rates: Rates
-            if let cached = known[record.model] { rates = cached }
-            else if unpriced.contains(record.model) { return Charge() }
-            else if let rate = Pricing.rates(for: record.model) { known[record.model] = rate; rates = rate }
-            else { unpriced.insert(record.model); return Charge() }
+            if let cached = known[mid] { rates = cached }
+            else if unpriced.contains(mid) { return Charge() }
+            else if let rate = Pricing.rates(for: record.model) { known[mid] = rate; rates = rate }
+            else { unpriced.insert(mid); return Charge() }
 
             let perRequestInput = record.isDetail
                 ? record.inputTokens
@@ -389,6 +568,9 @@ enum Pricing {
             }
             if modelID.contains("4-hydrogen") {
                 return Rates(input: 1500, cached: 75, output: 7500)
+            }
+            if modelID.contains("4-helium") {
+                return Rates(input: 750, cached: 37.5, output: 3750)
             }
             if modelID.contains("3.8-flash-cyber") {
                 return Rates(input: 1500, cached: 150, output: 7500)
@@ -511,9 +693,12 @@ struct CodexQuotaInfo: Sendable {
 }
 
 /// Immutable arrays share their storage with the per-file parser until the next append.
+/// When `isDeferredColdPlaceholder` is true, `records` was evicted while the dashboard is closed
+/// and `MonitorEngine` reuses its cached `BatchMenuSummary` keyed by `revision` until midnight or popover open.
 struct RecordBatch: Sendable {
     let revision: UUID
     let records: [RequestRecord]
+    var isDeferredColdPlaceholder: Bool = false
 }
 
 /// Session-only log events leave the request revision and sorted history intact.
@@ -651,7 +836,100 @@ enum AIFormatters {
     }
 
     static func parseISO8601(_ str: String) -> Date? {
+        var utf8 = str
+        if let epoch = utf8.withUTF8({ parseISO8601Epoch($0) }) {
+            return Date(timeIntervalSince1970: epoch)
+        }
         let text = str.contains(" ") ? str.replacingOccurrences(of: " ", with: "T") : str
         return try? Date.ISO8601FormatStyle(includingFractionalSeconds: text.contains(".")).parse(text)
+    }
+
+    static func parseISO8601Data(_ data: Data) -> Date? {
+        let epoch: Double? = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            return parseISO8601Epoch(UnsafeBufferPointer(start: base, count: raw.count))
+        }
+        if let epoch { return Date(timeIntervalSince1970: epoch) }
+        guard let str = String(data: data, encoding: .utf8) else { return nil }
+        return parseISO8601(str)
+    }
+
+    /// Zero-allocation O(1) ASCII ISO-8601 parser (`YYYY-MM-DD[T ]HH:MM:SS[.f+][Z|±HH:?MM]`).
+    static func parseISO8601Epoch(_ buf: UnsafeBufferPointer<UInt8>) -> Double? {
+        let n = buf.count
+        guard n >= 19 else { return nil }
+
+        @inline(__always) func digit(_ idx: Int) -> Int? {
+            let b = buf[idx]
+            return (b >= 48 && b <= 57) ? Int(b - 48) : nil
+        }
+        @inline(__always) func two(_ idx: Int) -> Int? {
+            guard let a = digit(idx), let b = digit(idx + 1) else { return nil }
+            return a * 10 + b
+        }
+        @inline(__always) func four(_ idx: Int) -> Int? {
+            guard let hi = two(idx), let lo = two(idx + 2) else { return nil }
+            return hi * 100 + lo
+        }
+
+        guard let year = four(0),
+              buf[4] == 45, // '-'
+              let month = two(5), (1...12).contains(month),
+              buf[7] == 45, // '-'
+              let day = two(8), (1...31).contains(day),
+              (buf[10] == 84 || buf[10] == 116 || buf[10] == 32), // 'T', 't', ' '
+              let hour = two(11), (0...23).contains(hour),
+              buf[13] == 58, // ':'
+              let minute = two(14), (0...59).contains(minute),
+              buf[16] == 58, // ':'
+              let second = two(17), (0...60).contains(second) else {
+            return nil
+        }
+
+        var i = 19
+        var frac = 0.0
+        if i < n && buf[i] == 46 { // '.'
+            i += 1
+            var scale = 0.1
+            var digits = 0
+            while i < n, let d = digit(i) {
+                if digits < 9 {
+                    frac += Double(d) * scale
+                    scale *= 0.1
+                }
+                digits += 1
+                i += 1
+            }
+            guard digits > 0 else { return nil }
+        }
+
+        var tzOffsetSec = 0
+        if i == n - 1 && (buf[i] == 90 || buf[i] == 122) { // 'Z', 'z'
+            i += 1
+        } else if i < n && (buf[i] == 43 || buf[i] == 45) { // '+', '-'
+            let sign = (buf[i] == 45) ? -1 : 1
+            i += 1
+            guard i + 2 <= n, let tzH = two(i), (0...23).contains(tzH) else { return nil }
+            i += 2
+            if i < n && buf[i] == 58 { i += 1 }
+            var tzM = 0
+            if i + 2 <= n, let m = two(i), (0...59).contains(m) {
+                tzM = m
+                i += 2
+            }
+            tzOffsetSec = sign * (tzH * 3600 + tzM * 60)
+        } else {
+            return nil
+        }
+        guard i == n else { return nil }
+
+        let yr = year - (month <= 2 ? 1 : 0)
+        let era = (yr >= 0 ? yr : yr - 399) / 400
+        let yoe = yr - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146097 + doe - 719468
+        let totalSec = days * 86400 + hour * 3600 + minute * 60 + min(59, second) - tzOffsetSec
+        return Double(totalSec) + frac
     }
 }

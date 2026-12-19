@@ -1,11 +1,12 @@
 import Foundation
 
 /// Incrementally collects Claude Code request metrics and live running state from ~/.claude/projects/*/*.jsonl
-/// using lightweight typed Decodable envelopes and string interning.
+/// using header gating for snapshot/progress noise, cached cwd project resolution, and persistent cold-file caching.
 final class ClaudeCollector: @unchecked Sendable {
     private final class Session {
         let sessionId: String
         var currentModel = "claude"
+        var lastRawCwd = ""
         var project: Project
         var isRunning = false
         var updatedAt: Date
@@ -49,17 +50,51 @@ final class ClaudeCollector: @unchecked Sendable {
         let message: Message?
     }
 
+    private static let ignorableMarkers: [Data] = [
+        Data("\"type\":\"file-history-snapshot\"".utf8),
+        Data("\"type\": \"file-history-snapshot\"".utf8),
+        Data("\"type\":\"progress\"".utf8),
+        Data("\"type\": \"progress\"".utf8),
+        Data("\"type\":\"summary\"".utf8),
+        Data("\"type\": \"summary\"".utf8),
+        Data("\"type\":\"queue-operation\"".utf8),
+        Data("\"type\": \"queue-operation\"".utf8)
+    ]
+
     private let decoder = JSONDecoder()
     private let projectsRoot: String
     private let tails = JSONLTails<Session>()
+    private let coldCache = LocalColdFileCache(name: "claude")
     private let health = HealthTracker("Claude Code 日志")
     private let rootListing = DirectoryListings<[String]>()
     private let subListings = DirectoryListings<[String]>()
     private var internedStrings = [String: String]()
+    private var hasCompletedInitialScan = false
+    private var fallbackByFilePath = [String: Project]()
+    private var activeBatchesByPath = [String: RecordBatch]()
+    private var activeSessionsByPath = [String: ActiveSession]()
+    private var lastHealthSnapshot = [CollectorHealth]()
+
+    var hasResidentColdMemory: Bool {
+        coldCache.hasResidentRows
+    }
+
+    @discardableResult
+    func evictIdleColdMemory() -> CollectorSnapshot {
+        coldCache.evictRowsForIdle()
+        internedStrings.removeAll(keepingCapacity: false)
+        return assembleSnapshot()
+    }
+
+    func hydrateColdMemoryIfNeeded() -> CollectorSnapshot? {
+        guard coldCache.hydrateRowsIfNeeded() else { return nil }
+        return assembleSnapshot()
+    }
 
     private func intern(_ s: String) -> String {
+        if s.utf8.count <= 15 { return s }
         if let existing = internedStrings[s] { return existing }
-        if internedStrings.count >= 256 { internedStrings.removeAll(keepingCapacity: true) }
+        if internedStrings.count >= 512 { internedStrings.removeAll(keepingCapacity: true) }
         internedStrings[s] = s
         return s
     }
@@ -70,16 +105,31 @@ final class ClaudeCollector: @unchecked Sendable {
             .appendingPathComponent("projects")
     }
 
-    func collect() -> CollectorSnapshot {
+    func collect(changedPaths: Set<String>? = nil) -> CollectorSnapshot {
         let fm = FileManager.default
         guard fm.fileExists(atPath: projectsRoot) else {
             return CollectorSnapshot(batches: [], sessions: [], health: [])
         }
 
+        coldCache.loadIfNeeded()
+        if hasCompletedInitialScan,
+           let targets = changedPaths,
+           !targets.isEmpty,
+           targets.allSatisfy({ fallbackByFilePath[$0] != nil }) {
+            let now = Date()
+            for filePath in targets {
+                guard let fallback = fallbackByFilePath[filePath] else { continue }
+                _ = processFile(filePath: filePath, fallbackProject: fallback, now: now)
+            }
+            return assembleSnapshot()
+        }
+
         health.begin()
-        var batches = [RecordBatch]()
-        var runningSessions = [ActiveSession]()
         var seenFiles = Set<String>()
+        var activeTailFiles = Set<String>()
+        fallbackByFilePath.removeAll(keepingCapacity: true)
+        activeBatchesByPath.removeAll(keepingCapacity: true)
+        activeSessionsByPath.removeAll(keepingCapacity: true)
         let now = Date()
 
         let projectDirs = health.read(projectsRoot, optional: true) {
@@ -101,46 +151,124 @@ final class ClaudeCollector: @unchecked Sendable {
             for fileName in files {
                 let filePath = (dirPath as NSString).appendingPathComponent(fileName)
                 seenFiles.insert(filePath)
-                guard let session = health.read(filePath, optional: true, {
-                    try tails.read(filePath, initial: { Session(filePath, $0, project: fallbackProject) }) { s, line, modified in
-                        self.consume(line, session: s, modified: modified)
-                    }
-                }) else { continue }
-
-                if let batch = session.history.batch() {
-                    batches.append(batch)
-                }
-
-                if session.isRunning && now.timeIntervalSince(session.updatedAt) < 900 {
-                    runningSessions.append(ActiveSession(
-                        id: session.sessionId,
-                        provider: .claude,
-                        sourceApp: "Claude Code",
-                        title: "",
-                        model: session.currentModel,
-                        state: .running(detail: "运行中"),
-                        updatedAt: session.updatedAt,
-                        totalTokens: session.totalTokens,
-                        latestTPS: session.latestTPS,
-                        project: session.project
-                    ))
+                fallbackByFilePath[filePath] = fallbackProject
+                if processFile(filePath: filePath, fallbackProject: fallbackProject, now: now) {
+                    activeTailFiles.insert(filePath)
                 }
             }
         }
 
         rootListing.finish()
         subListings.finish()
-        tails.prune(seenFiles)
+        tails.prune(activeTailFiles)
+        coldCache.pruneAndFlush(seen: seenFiles)
+        hasCompletedInitialScan = true
 
-        let h = health.finish(hasData: !batches.isEmpty || !runningSessions.isEmpty)
-        return CollectorSnapshot(batches: batches, sessions: runningSessions, health: [h])
+        let hasData = coldCache.coalescedBatch() != nil || !activeBatchesByPath.isEmpty || !activeSessionsByPath.isEmpty
+        let h = health.finish(hasData: hasData)
+        lastHealthSnapshot = [h]
+        return assembleSnapshot()
+    }
+
+    @discardableResult
+    private func processFile(filePath: String, fallbackProject: Project, now: Date) -> Bool {
+        guard let stamp = health.read(filePath, optional: true, { try FileStamp(filePath) }) else {
+            activeBatchesByPath.removeValue(forKey: filePath)
+            activeSessionsByPath.removeValue(forKey: filePath)
+            return false
+        }
+
+        if coldCache.lookup(filePath, stamp: stamp) != nil {
+            activeBatchesByPath.removeValue(forKey: filePath)
+            activeSessionsByPath.removeValue(forKey: filePath)
+            return false
+        }
+
+        coldCache.remove(filePath)
+        guard let session = health.read(filePath, optional: true, {
+            try tails.read(
+                filePath,
+                stamp: stamp,
+                initial: { Session(filePath, $0, project: fallbackProject) },
+                shouldConsumeFullLine: { header, s, _ in
+                    s.line += 1
+                    for marker in Self.ignorableMarkers where header.range(of: marker) != nil {
+                        return false
+                    }
+                    return true
+                },
+                consume: { s, line, modified in
+                    self.consume(line, session: s, modified: modified)
+                }
+            )
+        }) else {
+            activeBatchesByPath.removeValue(forKey: filePath)
+            activeSessionsByPath.removeValue(forKey: filePath)
+            return false
+        }
+
+        let isStillRunning = session.isRunning && now.timeIntervalSince(session.updatedAt) < 180
+        if !isStillRunning
+            && now.timeIntervalSince(stamp.modified) >= 600
+            && tails.settledEntry(filePath) != nil {
+            coldCache.storeEntry(
+                filePath,
+                stamp: stamp,
+                latestModel: session.currentModel,
+                totalTokens: session.totalTokens,
+                latestTPS: session.latestTPS,
+                lastStepAt: session.updatedAt,
+                project: session.project,
+                rows: session.history.rows
+            )
+            tails.remove(filePath)
+            activeBatchesByPath.removeValue(forKey: filePath)
+            activeSessionsByPath.removeValue(forKey: filePath)
+            return false
+        }
+
+        if let batch = session.history.batch() {
+            activeBatchesByPath[filePath] = batch
+        } else {
+            activeBatchesByPath.removeValue(forKey: filePath)
+        }
+
+        if isStillRunning {
+            activeSessionsByPath[filePath] = ActiveSession(
+                id: session.sessionId,
+                provider: .claude,
+                sourceApp: "Claude Code",
+                title: "",
+                model: session.currentModel,
+                state: .running(detail: "运行中"),
+                updatedAt: session.updatedAt,
+                totalTokens: session.totalTokens,
+                latestTPS: session.latestTPS,
+                project: session.project
+            )
+        } else {
+            activeSessionsByPath.removeValue(forKey: filePath)
+        }
+        return true
+    }
+
+    private func assembleSnapshot() -> CollectorSnapshot {
+        var batches = [RecordBatch]()
+        batches.reserveCapacity(1 + activeBatchesByPath.count)
+        if let cold = coldCache.coalescedBatch() { batches.append(cold) }
+        batches.append(contentsOf: activeBatchesByPath.values)
+        return CollectorSnapshot(
+            batches: batches,
+            sessions: Array(activeSessionsByPath.values),
+            health: lastHealthSnapshot
+        )
     }
 
     private func consume(_ line: Data, session s: Session, modified: Date) {
-        s.line += 1
         guard let env = try? decoder.decode(LineEnvelope.self, from: line) else { return }
         let kind = env.type ?? ""
-        if let cwd = env.cwd, !cwd.isEmpty {
+        if let cwd = env.cwd, !cwd.isEmpty, cwd != s.lastRawCwd {
+            s.lastRawCwd = cwd
             let resolved = Project.resolve(cwd)
             if resolved.projectPath != nil {
                 s.project = Project(

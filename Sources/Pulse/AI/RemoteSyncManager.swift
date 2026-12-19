@@ -41,6 +41,7 @@ final class RemoteSyncManager: ObservableObject {
     private var etags = [String: String]()
     private var snapshots = [String: CollectorSnapshot]()
     private var started = false
+    private var isPaused = false
     private var timer: Timer?
     @Published private(set) var statuses: [RemoteHostStatus]
     var onUpdate: (() -> Void)?
@@ -102,6 +103,53 @@ final class RemoteSyncManager: ObservableObject {
 
     var enabledHosts: [String] { enabled }
     var cachedSnapshots: [CollectorSnapshot] { enabled.compactMap { snapshots[$0] } }
+
+    var hasResidentColdMemory: Bool {
+        snapshots.values.contains { snap in
+            snap.batches.contains { !$0.isDeferredColdPlaceholder && !$0.records.isEmpty }
+        }
+    }
+
+    func evictIdleColdMemory() {
+        guard hasResidentColdMemory else { return }
+        for (host, snap) in snapshots {
+            let needsEvict = snap.batches.contains { !$0.isDeferredColdPlaceholder && !$0.records.isEmpty }
+            guard needsEvict else { continue }
+            let placeholders = snap.batches.map {
+                RecordBatch(revision: $0.revision, records: [], isDeferredColdPlaceholder: true)
+            }
+            snapshots[host] = CollectorSnapshot(
+                batches: placeholders,
+                sessions: snap.sessions,
+                codexQuota: snap.codexQuota,
+                quotaSamples: snap.quotaSamples,
+                health: snap.health
+            )
+        }
+    }
+
+    @discardableResult
+    func hydrateColdMemoryIfNeeded() -> Bool {
+        var changed = false
+        for host in enabled {
+            guard let existing = snapshots[host] else { continue }
+            let needsLoad = existing.batches.contains(where: \.isDeferredColdPlaceholder)
+            guard needsLoad, let records = try? RemoteTransport.loadRecordsFast(host) else { continue }
+            let preservedRev = existing.batches.first?.revision ?? UUID()
+            let restoredBatches = records.isEmpty
+                ? [RecordBatch]()
+                : [RecordBatch(revision: preservedRev, records: records, isDeferredColdPlaceholder: false)]
+            snapshots[host] = CollectorSnapshot(
+                batches: restoredBatches,
+                sessions: existing.sessions,
+                codexQuota: existing.codexQuota,
+                quotaSamples: existing.quotaSamples,
+                health: existing.health
+            )
+            changed = true
+        }
+        return changed
+    }
 
     // An hourly bucket has one representative timestamp. Only shift the rolling 24h cutoff
     // for hosts synced within the last 2 hours so stale offline caches never pollute "Today".
@@ -166,7 +214,7 @@ final class RemoteSyncManager: ObservableObject {
     }
 
     private func updateTimer() {
-        guard started && !enabled.isEmpty else {
+        guard started && !isPaused && !enabled.isEmpty else {
             timer?.invalidate()
             timer = nil
             return
@@ -176,6 +224,19 @@ final class RemoteSyncManager: ObservableObject {
             MainActor.assumeIsolated { self?.enqueueDueHosts() }
         }
         timer?.tolerance = 60
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard isPaused != paused else { return }
+        isPaused = paused
+        if paused {
+            pending.removeAll()
+            timer?.invalidate()
+            timer = nil
+        } else {
+            updateTimer()
+            syncIfStale(minInterval: 300)
+        }
     }
 
     func stop() {
@@ -228,7 +289,7 @@ final class RemoteSyncManager: ObservableObject {
     func syncNow() { enqueue(enabled) }
 
     func syncIfStale(minInterval: TimeInterval = 60) {
-        guard started && !enabled.isEmpty else { return }
+        guard started && !isPaused && !enabled.isEmpty else { return }
         let now = Date()
         let due = enabled.filter { host in
             if let retry = retries[host], retry.after > now { return false }
@@ -247,6 +308,7 @@ final class RemoteSyncManager: ObservableObject {
     }
 
     private func enqueue(_ hosts: [String]) {
+        guard !isPaused else { return }
         for host in hosts where !pending.contains(host) && !inFlight.contains(host) { pending.append(host) }
         drain()
     }
@@ -336,11 +398,35 @@ enum RemoteTransport {
             .appendingPathComponent(safe).appendingPathComponent("snapshot.json.gz")
     }
 
+    static func recordsBinURL(for gzURL: URL) -> URL {
+        gzURL.deletingLastPathComponent().appendingPathComponent("records_v1.bin")
+    }
+
     static func load(_ host: String) throws -> RemoteResult {
-        guard let result = try decode(Data(contentsOf: cacheURL(host), options: .mappedIfSafe), host: host) else {
+        let gzURL = cacheURL(host)
+        guard let result = try decode(Data(contentsOf: gzURL, options: .mappedIfSafe), host: host) else {
             throw RemoteError("本地缓存缺少完整快照")
         }
+        let binURL = recordsBinURL(for: gzURL)
+        if !FileManager.default.fileExists(atPath: binURL.path) {
+            try? encodeBinaryRecords(result.snapshot.records).write(to: binURL, options: .atomic)
+        }
         return result
+    }
+
+    static func loadRecordsFast(_ host: String) throws -> [RequestRecord] {
+        let gzURL = cacheURL(host)
+        let binURL = recordsBinURL(for: gzURL)
+        if let gzStamp = try? FileStamp(gzURL.path),
+           let binStamp = try? FileStamp(binURL.path),
+           binStamp.modified >= gzStamp.modified,
+           let binData = try? Data(contentsOf: binURL, options: .mappedIfSafe),
+           let decoded = decodeBinaryRecords(binData, host: host) {
+            return decoded
+        }
+        let full = try load(host)
+        try? encodeBinaryRecords(full.snapshot.records).write(to: binURL, options: .atomic)
+        return full.snapshot.records
     }
 
     static func fetch(_ host: String, etag: String?) async throws -> RemoteResult? {
@@ -398,7 +484,214 @@ enum RemoteTransport {
         let fm = FileManager.default
         try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: file, options: .atomic)
+        try? encodeBinaryRecords(result.snapshot.records).write(to: recordsBinURL(for: file), options: .atomic)
         return result
+    }
+
+    private static let binaryMagic: UInt64 = 0x504C5352_4D543031 // "PLSRMT01"
+
+    private static func encodeBinaryRecords(_ records: [RequestRecord]) -> Data {
+        let pool = AIInternPool.shared
+        var strings: [String] = []
+        var strIdx: [String: UInt32] = [:]
+        func intern(_ s: String) -> UInt32 {
+            if let hit = strIdx[s] { return hit }
+            let idx = UInt32(strings.count)
+            strings.append(s)
+            strIdx[s] = idx
+            return idx
+        }
+        func internOpt(_ s: String?) -> UInt32 {
+            guard let s else { return UInt32.max }
+            return intern(s)
+        }
+
+        var modelMap: [UInt32: UInt32] = [:]
+        var projMap: [UInt32: (UInt32, UInt32)] = [:]
+        for r in records {
+            if modelMap[r.modelID] == nil {
+                modelMap[r.modelID] = intern(pool.model(for: r.modelID))
+            }
+            if projMap[r.projectID] == nil {
+                let p = pool.project(for: r.projectID)
+                projMap[r.projectID] = (internOpt(p.projectPath), internOpt(p.customName))
+            }
+        }
+
+        var out = Data()
+        out.reserveCapacity(64 + strings.count * 24 + records.count * 64)
+        func put<T>(_ value: T) {
+            var v = value
+            withUnsafeBytes(of: &v) { out.append(contentsOf: $0) }
+        }
+        func putStr(_ s: String) {
+            let u = s.utf8
+            put(UInt32(u.count).littleEndian)
+            out.append(contentsOf: u)
+        }
+
+        put(binaryMagic.littleEndian)
+        put(UInt32(strings.count).littleEndian)
+        for s in strings { putStr(s) }
+        put(UInt32(records.count).littleEndian)
+        for r in records {
+            let pTag: UInt8 = (r.provider == .gpt) ? 0 : ((r.provider == .gemini) ? 1 : 2)
+            put(pTag)
+            put((modelMap[r.modelID] ?? 0).littleEndian)
+            put(r.timestampEpoch.bitPattern.littleEndian)
+            put(Int64(r.inputTokens).littleEndian)
+            put(Int64(r.cachedTokens).littleEndian)
+            put(Int64(r.outputTokens).littleEndian)
+            put(r.rawTPS.bitPattern.littleEndian)
+            let pair = projMap[r.projectID] ?? (UInt32.max, UInt32.max)
+            put(pair.0.littleEndian)
+            put(pair.1.littleEndian)
+            put(Int32(clamping: r.requestCount).littleEndian)
+            put(UInt8(r.isDetail ? 1 : 0))
+            put(Int32(clamping: r.measuredRequestCount ?? 0).littleEndian)
+            put(Int64(r.billableCachedTokens ?? -1).littleEndian)
+            if let last = r.lastMeasuredTPS {
+                put(last.date.timeIntervalSince1970.bitPattern.littleEndian)
+                put(Float(last.value).bitPattern.littleEndian)
+            } else {
+                put(UInt64(0).littleEndian)
+                put(UInt32(0).littleEndian)
+            }
+        }
+        return out
+    }
+
+    private static func decodeBinaryRecords(_ data: Data, host: String) -> [RequestRecord]? {
+        var offset = 0
+        let count = data.count
+        let pool = AIInternPool.shared
+        let hostID = pool.internHost(host)
+
+        func readU8() -> UInt8? {
+            guard offset + 1 <= count else { return nil }
+            defer { offset += 1 }
+            return data[data.startIndex + offset]
+        }
+        func readU32() -> UInt32? {
+            guard offset + 4 <= count else { return nil }
+            var v: UInt32 = 0
+            _ = withUnsafeMutableBytes(of: &v) { data.copyBytes(to: $0, from: (data.startIndex + offset)..<(data.startIndex + offset + 4)) }
+            offset += 4
+            return UInt32(littleEndian: v)
+        }
+        func readI32() -> Int32? { readU32().map { Int32(bitPattern: $0) } }
+        func readU64() -> UInt64? {
+            guard offset + 8 <= count else { return nil }
+            var v: UInt64 = 0
+            _ = withUnsafeMutableBytes(of: &v) { data.copyBytes(to: $0, from: (data.startIndex + offset)..<(data.startIndex + offset + 8)) }
+            offset += 8
+            return UInt64(littleEndian: v)
+        }
+        func readI64() -> Int64? { readU64().map { Int64(bitPattern: $0) } }
+        func readStr() -> String? {
+            guard let len32 = readU32() else { return nil }
+            let len = Int(len32)
+            guard len >= 0, offset + len <= count else { return nil }
+            let slice = data[(data.startIndex + offset)..<(data.startIndex + offset + len)]
+            offset += len
+            return String(data: slice, encoding: .utf8)
+        }
+
+        guard readU64() == binaryMagic,
+              let strCount32 = readU32(), strCount32 <= 200_000 else { return nil }
+        let strCount = Int(strCount32)
+        var strings: [String] = []
+        strings.reserveCapacity(strCount)
+        for _ in 0..<strCount {
+            guard let s = readStr() else { return nil }
+            strings.append(s)
+        }
+
+        var strToModel: [UInt32?] = Array(repeating: nil, count: strCount)
+        func modelID(_ idx: UInt32) -> UInt32? {
+            let i = Int(idx)
+            guard i >= 0, i < strCount else { return nil }
+            if let hit = strToModel[i] { return hit }
+            let id = pool.internModel(strings[i])
+            strToModel[i] = id
+            return id
+        }
+
+        var pairToProj: [UInt64: UInt32] = [:]
+        func projID(_ pIdx: UInt32, _ cIdx: UInt32) -> UInt32? {
+            let p: String?
+            if pIdx == UInt32.max { p = nil }
+            else {
+                guard Int(pIdx) < strCount else { return nil }
+                p = strings[Int(pIdx)]
+            }
+            let c: String?
+            if cIdx == UInt32.max { c = nil }
+            else {
+                guard Int(cIdx) < strCount else { return nil }
+                c = strings[Int(cIdx)]
+            }
+            let key = (UInt64(pIdx) << 32) | UInt64(cIdx)
+            if let hit = pairToProj[key] { return hit }
+            let id = pool.internProject(Project(projectPath: p, customName: c))
+            pairToProj[key] = id
+            return id
+        }
+
+        guard let recCount32 = readU32(), recCount32 <= 2_000_000 else { return nil }
+        let recCount = Int(recCount32)
+        var rows: [RequestRecord] = []
+        rows.reserveCapacity(recCount)
+
+        for _ in 0..<recCount {
+            guard let pTag = readU8(),
+                  let mIdx = readU32(),
+                  let mID = modelID(mIdx),
+                  let tsBits = readU64(),
+                  let inp = readI64(),
+                  let cached = readI64(),
+                  let out = readI64(),
+                  let tpsBits = readU32(),
+                  let pIdx = readU32(),
+                  let cIdx = readU32(),
+                  let prID = projID(pIdx, cIdx),
+                  let reqCnt = readI32(),
+                  let detailFlag = readU8(),
+                  let measCnt = readI32(),
+                  let billCached = readI64(),
+                  let lastEpochBits = readU64(),
+                  let lastValBits = readU32() else { return nil }
+
+            let prov: AIProvider
+            switch pTag {
+            case 0: prov = .gpt
+            case 1: prov = .gemini
+            case 2: prov = .claude
+            default: return nil
+            }
+
+            var rec = RequestRecord(
+                provider: prov,
+                modelID: mID,
+                timestampEpoch: Double(bitPattern: tsBits),
+                inputTokens: Int(inp),
+                cachedTokens: Int(cached),
+                outputTokens: Int(out),
+                tpsRaw: Float(bitPattern: tpsBits),
+                hostID: hostID,
+                projectID: prID
+            )
+            rec.requestCount = Int(reqCnt)
+            rec.isDetail = (detailFlag == 1)
+            if measCnt > 0 { rec.measuredRequestCount = Int(measCnt) }
+            if billCached >= 0 { rec.billableCachedTokens = Int(billCached) }
+            let lastEpoch = Double(bitPattern: lastEpochBits)
+            if lastEpoch > 0 {
+                rec.lastMeasuredTPS = (Date(timeIntervalSince1970: lastEpoch), Double(Float(bitPattern: lastValBits)))
+            }
+            rows.append(rec)
+        }
+        return rows
     }
 
     private static func decode(_ data: Data, host: String) throws -> RemoteResult? {
@@ -521,15 +814,9 @@ private enum RemotePayload: Decodable {
             _ = try r.decode(String.self) // sessionId
             _ = try r.decode(String.self) // sessionTitle
             let proj = try project(&r)
-            if prov == .claude {
-                if version == 2 {
-                    _ = try r.decode(Int.self)
-                    _ = try r.decode(Int.self)
-                }
-                continue
-            }
+            let resolvedProv: AIProvider = (prov == .gemini && model.lowercased().contains("claude")) ? .claude : prov
             var record = RequestRecord(
-                provider: prov,
+                provider: resolvedProv,
                 model: model,
                 timestamp: timestamp,
                 inputTokens: inputTokens,
@@ -581,9 +868,10 @@ private enum RemotePayload: Decodable {
                 let totalTok = try r.decode(Int.self)
                 let latestTps = try r.decodeIfPresent(Double.self)
                 let proj = try project(&r)
+                let resolvedSource: AIProvider = (source == .gemini && model.lowercased().contains("claude")) ? .claude : source
                 sessions.append(ActiveSession(
                     id: prefix + rawId,
-                    provider: source,
+                    provider: resolvedSource,
                     sourceApp: intern(app),
                     title: title,
                     model: intern(model),

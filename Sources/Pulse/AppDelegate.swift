@@ -83,6 +83,24 @@ private final class MenuBarCanvasView: NSView {
         var slotFrames: [(x: CGFloat, width: CGFloat, topSize: NSSize, botSize: NSSize)] = []
     }
 
+    private struct SlotGlyphKey: Hashable {
+        let text: String
+        let isTop: Bool
+        let mono: Bool
+        let colorBucket: Int
+        let isDark: Bool
+    }
+
+    private struct CachedGlyphLine {
+        let line: CTLine
+        let inkBounds: CGRect
+    }
+
+    private static let rgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private var glyphCache: [SlotGlyphKey: CachedGlyphLine] = [:]
+    private var cachedDividerGradientDark: CGGradient?
+    private var cachedDividerGradientLight: CGGradient?
+
     private var state = MenuBarRenderState()
     private var layout = LayoutCache()
     private var waveFrameDark: CGImage?
@@ -391,13 +409,23 @@ private final class MenuBarCanvasView: NSView {
                 width: barW,
                 height: barH
             )
-            let cs = CGColorSpaceCreateDeviceRGB()
-            let clear = NSColor.labelColor.withAlphaComponent(0.0).cgColor
-            let mid = NSColor.labelColor.withAlphaComponent(0.38).cgColor
-            let peak = NSColor.labelColor.withAlphaComponent(0.44).cgColor
-            let colors: [CGColor] = [clear, mid, peak, mid, clear]
-            let locs: [CGFloat] = [0.0, 0.30, 0.50, 0.70, 1.0]
-            guard let grad = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: locs) else { return }
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let grad: CGGradient?
+            if isDark, let cached = cachedDividerGradientDark {
+                grad = cached
+            } else if !isDark, let cached = cachedDividerGradientLight {
+                grad = cached
+            } else {
+                let clear = NSColor.labelColor.withAlphaComponent(0.0).cgColor
+                let mid = NSColor.labelColor.withAlphaComponent(0.38).cgColor
+                let peak = NSColor.labelColor.withAlphaComponent(0.44).cgColor
+                let colors: [CGColor] = [clear, mid, peak, mid, clear]
+                let locs: [CGFloat] = [0.0, 0.30, 0.50, 0.70, 1.0]
+                let built = CGGradient(colorsSpace: Self.rgbColorSpace, colors: colors as CFArray, locations: locs)
+                if isDark { cachedDividerGradientDark = built } else { cachedDividerGradientLight = built }
+                grad = built
+            }
+            guard let grad else { return }
 
             cg.saveGState()
             cg.addPath(CGPath(roundedRect: barRect, cornerWidth: barW * 0.5, cornerHeight: barW * 0.5, transform: nil))
@@ -457,39 +485,64 @@ private final class MenuBarCanvasView: NSView {
         cg.restoreGState()
     }
 
+    private func cachedGlyphLine(
+        text: String,
+        isTop: Bool,
+        mono: Bool,
+        colorBucket: Int,
+        isDark: Bool
+    ) -> CachedGlyphLine {
+        let key = SlotGlyphKey(text: text, isTop: isTop, mono: mono, colorBucket: colorBucket, isDark: isDark)
+        if let hit = glyphCache[key] { return hit }
+
+        let color: NSColor
+        switch (isTop, colorBucket) {
+        case (true, 2): color = NSColor.systemRed.withAlphaComponent(0.96)
+        case (false, 2): color = NSColor.systemRed.withAlphaComponent(0.84)
+        case (true, 1): color = NSColor.systemOrange.withAlphaComponent(0.92)
+        case (false, 1): color = NSColor.systemOrange.withAlphaComponent(0.80)
+        case (true, _): color = NSColor.labelColor.withAlphaComponent(0.88)
+        case (false, _): color = NSColor.labelColor.withAlphaComponent(0.72)
+        }
+        let font = isTop ? Self.slotTopFont : (mono ? Self.slotBotMonoFont : Self.slotBotFont)
+        let ctLine = CTLineCreateWithAttributedString(NSAttributedString(
+            string: text,
+            attributes: [.font: font, .foregroundColor: color]
+        ))
+        let ink = CTLineGetBoundsWithOptions(ctLine, .useGlyphPathBounds)
+        let entry = CachedGlyphLine(line: ctLine, inkBounds: ink)
+        if glyphCache.count >= 96 {
+            glyphCache.removeAll(keepingCapacity: true)
+        }
+        glyphCache[key] = entry
+        return entry
+    }
+
     private func drawSlot(
         item: MenuBarSlotRenderItem,
         frame: (x: CGFloat, width: CGFloat, topSize: NSSize, botSize: NSSize),
         in slotRect: NSRect,
         cg: CGContext
     ) {
-        let topColor: NSColor
-        let botColor: NSColor
-        switch item.colorBucket {
-        case 2:
-            topColor = NSColor.systemRed.withAlphaComponent(0.96)
-            botColor = NSColor.systemRed.withAlphaComponent(0.84)
-        case 1:
-            topColor = NSColor.systemOrange.withAlphaComponent(0.92)
-            botColor = NSColor.systemOrange.withAlphaComponent(0.80)
-        default:
-            topColor = NSColor.labelColor.withAlphaComponent(0.88)
-            botColor = NSColor.labelColor.withAlphaComponent(0.72)
-        }
-
-        let botFont = item.monoBottom ? Self.slotBotMonoFont : Self.slotBotFont
-        let topLine = CTLineCreateWithAttributedString(NSAttributedString(
-            string: item.top,
-            attributes: [.font: Self.slotTopFont, .foregroundColor: topColor]
-        ))
-        let botLine = CTLineCreateWithAttributedString(NSAttributedString(
-            string: item.bottom,
-            attributes: [.font: botFont, .foregroundColor: botColor]
-        ))
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let topGlyph = cachedGlyphLine(
+            text: item.top,
+            isTop: true,
+            mono: true,
+            colorBucket: item.colorBucket,
+            isDark: isDark
+        )
+        let botGlyph = cachedGlyphLine(
+            text: item.bottom,
+            isTop: false,
+            mono: item.monoBottom,
+            colorBucket: item.colorBucket,
+            isDark: isDark
+        )
 
         // Align both rows by their true optical ink centers (eliminates monospaced "1" left-bearing bias).
-        let topInk = CTLineGetBoundsWithOptions(topLine, .useGlyphPathBounds)
-        let botInk = CTLineGetBoundsWithOptions(botLine, .useGlyphPathBounds)
+        let topInk = topGlyph.inkBounds
+        let botInk = botGlyph.inkBounds
 
         let rowGap: CGFloat = 2.0
         let totalInkH = topInk.height + botInk.height + rowGap
@@ -504,9 +557,9 @@ private final class MenuBarCanvasView: NSView {
         cg.saveGState()
         cg.textMatrix = .identity
         cg.textPosition = CGPoint(x: topOriginX, y: topBaselineY)
-        CTLineDraw(topLine, cg)
+        CTLineDraw(topGlyph.line, cg)
         cg.textPosition = CGPoint(x: botOriginX, y: botBaselineY)
-        CTLineDraw(botLine, cg)
+        CTLineDraw(botGlyph.line, cg)
         cg.restoreGState()
     }
 }
@@ -526,10 +579,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var lastAppliedLength: CGFloat = -1
     private var lastMenuBarReading = MenuBarReading()
+    private var lastMeasuredAIText: String = ""
+    private var lastMeasuredAIWidth: CGFloat = 38.0
     private var distributedObserver: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var notificationObservers: [NSObjectProtocol] = []
     private var idleTeardownWorkItem: DispatchWorkItem?
+    private var sigtermSource: DispatchSourceSignal?
     private var cancellables = Set<AnyCancellable>()
     private let hotKeyManager = GlobalHotKeyManager()
 
@@ -565,6 +621,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         NSApp.setActivationPolicy(.accessory)
+
+        signal(SIGTERM, SIG_IGN)
+        let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        termSrc.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        termSrc.resume()
+        sigtermSource = termSrc
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -602,24 +666,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         let nc = NSWorkspace.shared.notificationCenter
-        workspaceObservers.append(
-            nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.isScreenSuspended = true
-                    self?.aiEngine.setPaused(true)
-                    self?.refreshMenuBar()
+        for sleepName in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
+            workspaceObservers.append(
+                nc.addObserver(forName: sleepName, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.isScreenSuspended = true
+                        self?.aiEngine.setPaused(true)
+                        self?.refreshMenuBar()
+                    }
                 }
-            }
-        )
-        workspaceObservers.append(
-            nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.isScreenSuspended = false
-                    self?.aiEngine.setPaused(false)
-                    self?.refreshMenuBar()
+            )
+        }
+        for wakeName in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
+            workspaceObservers.append(
+                nc.addObserver(forName: wakeName, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.isScreenSuspended = false
+                        self?.aiEngine.setPaused(false)
+                        self?.refreshMenuBar()
+                    }
                 }
-            }
-        )
+            )
+        }
         workspaceObservers.append(
             nc.addObserver(
                 forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
@@ -701,6 +769,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         hotKeyManager.unregister()
         PulseConfigStore.shared.flushNow()
         if let obs = distributedObserver {
@@ -869,13 +939,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let clampedTPS = max(10.0, min(180.0, aiEngine.liveLatestTPS ?? 45))
         waveSpeed = 0.68 + (clampedTPS - 10.0) / 170.0 * 0.48
 
-        if let dt = profile.interval {
-            if waveTimer == nil || abs(waveTimerInterval - dt) > 0.005 {
+        let totalCount = max(runningFramesDark.count, runningFramesLight.count)
+        guard totalCount > 0 else { return (false, nil, nil) }
+
+        if profile.interval != nil && totalCount > 1 {
+            // Align timer interval directly to 1 distinct frame step so every wakeup swaps a frame (zero no-op ticks)
+            let dt = max(0.08, min(0.14, 1.0 / (Double(totalCount) * waveSpeed)))
+            if waveTimer == nil || abs(waveTimerInterval - dt) > 0.012 {
                 waveTimer?.invalidate()
                 let t = Timer.scheduledTimer(withTimeInterval: dt, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.advanceWaveFrame(by: dt) }
+                    MainActor.assumeIsolated { self?.stepWaveFrame() }
                 }
-                t.tolerance = profile.tolerance
+                t.tolerance = max(0.02, dt * 0.28)
                 waveTimer = t
                 waveTimerInterval = dt
             }
@@ -885,9 +960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             waveTimerInterval = 0
         }
 
-        let totalCount = max(runningFramesDark.count, runningFramesLight.count)
-        guard totalCount > 0 else { return (false, nil, nil) }
-        let idx = min(totalCount - 1, max(0, Int(wavePhase * Double(totalCount))))
+        let idx = min(totalCount - 1, max(0, lastFrameIndex >= 0 ? lastFrameIndex : Int(wavePhase * Double(totalCount))))
         lastFrameIndex = idx
         return (
             true,
@@ -896,18 +969,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         )
     }
 
-    private func advanceWaveFrame(by dt: TimeInterval) {
+    private func stepWaveFrame() {
         let totalCount = max(runningFramesDark.count, runningFramesLight.count)
-        guard totalCount > 0 else { return }
-        wavePhase = (wavePhase + dt * waveSpeed).truncatingRemainder(dividingBy: 1.0)
-        let idx = min(totalCount - 1, max(0, Int(wavePhase * Double(totalCount))))
-        if idx != lastFrameIndex {
-            lastFrameIndex = idx
-            canvasView?.updateWaveFrameOnly(
-                dark: idx < runningFramesDark.count ? runningFramesDark[idx] : nil,
-                light: idx < runningFramesLight.count ? runningFramesLight[idx] : nil
-            )
-        }
+        guard totalCount > 1 else { return }
+        let idx = (max(0, lastFrameIndex) + 1) % totalCount
+        lastFrameIndex = idx
+        wavePhase = Double(idx) / Double(totalCount)
+        canvasView?.updateWaveFrameOnly(
+            dark: idx < runningFramesDark.count ? runningFramesDark[idx] : nil,
+            light: idx < runningFramesLight.count ? runningFramesLight[idx] : nil
+        )
     }
 
     private func stopWaveAnimation() {
@@ -932,7 +1003,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let hasAIBlock = monitor.showMenuBarECG
         let aiText = hasAIBlock ? currentAIBadgeText() : ""
-        let aiWidth = hasAIBlock ? MenuBarCanvasView.measureAITextWidth(aiText) : 0
+        let aiWidth: CGFloat
+        if hasAIBlock {
+            if aiText == lastMeasuredAIText {
+                aiWidth = lastMeasuredAIWidth
+            } else {
+                let measured = MenuBarCanvasView.measureAITextWidth(aiText)
+                lastMeasuredAIText = aiText
+                lastMeasuredAIWidth = measured
+                aiWidth = measured
+            }
+        } else {
+            aiWidth = 0
+        }
         let wave = syncRunningWaveFrames(badgeText: aiText, targetW: aiWidth)
 
         let activeSet = Set(reading.metrics)
@@ -1067,7 +1150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             applyPopoverPin(monitor.isPopoverPinned)
             monitor.setPopoverOpen(true)
             aiEngine.setDashboardVisible(true)
-            aiEngine.refresh()
+            aiEngine.refreshIfStale(minInterval: 45)
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate()
         }
@@ -1090,6 +1173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.popover?.contentViewController = nil
                 self.popover = nil
                 self.hostingController = nil
+                FloatingTooltip.shared.releaseIdleResources()
                 self.monitor.releaseIdleDashboardMemory()
                 self.aiEngine.releaseIdleDashboardMemory()
                 malloc_zone_pressure_relief(nil, 0)

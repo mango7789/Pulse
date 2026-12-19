@@ -164,7 +164,21 @@ final class ThermalCollector {
         }
     }
 
-    /// Lightweight path for `CPU + Power/Temp` menu bar mode.
+    /// Lightweight path for background thermal alert checks (skips power keys, ZERO heap allocations).
+    func sampleCPUTempOnly() -> Double? {
+        ensureInitialized()
+        guard conn != 0 else { return nil }
+        let pStat = readGroupStats(pCoreKeys)
+        let eStat = readGroupStats(eCoreKeys)
+        let totalCount = pStat.count + eStat.count
+        if totalCount > 0 {
+            return (pStat.sum + eStat.sum) / Double(totalCount)
+        }
+        let fbStat = readGroupStats(fallbackCPUKeys)
+        return fbStat.count > 0 ? (fbStat.sum / Double(fbStat.count)) : nil
+    }
+
+    /// Lightweight path for `CPU + Power/Temp` menu bar mode (ZERO heap allocations).
     func sampleMenuBarPowerAndTemp() -> (watts: Double?, cpuCelsius: Int?) {
         ensureInitialized()
         guard conn != 0 else { return (nil, nil) }
@@ -176,18 +190,7 @@ final class ThermalCollector {
             watts = v
         }
 
-        let cpuVals = readGroup(pCoreKeys) + readGroup(eCoreKeys)
-        var celsius: Int? = nil
-        if !cpuVals.isEmpty {
-            let avg = cpuVals.reduce(0, +) / Double(cpuVals.count)
-            celsius = Int(avg.rounded())
-        } else {
-            let fb = readGroup(fallbackCPUKeys)
-            if !fb.isEmpty {
-                let avg = fb.reduce(0, +) / Double(fb.count)
-                celsius = Int(avg.rounded())
-            }
-        }
+        let celsius = sampleCPUTempOnly().map { Int($0.rounded()) }
         return (watts, celsius)
     }
 
@@ -197,6 +200,7 @@ final class ThermalCollector {
 
         var snap = ThermalSnapshot()
         var readings: [SensorReading] = []
+        readings.reserveCapacity(4)
 
         if let pKey = systemPowerKey, let v = readNumeric(pKey), v >= 0 && v < 500 {
             snap.systemWatts = v
@@ -210,6 +214,7 @@ final class ThermalCollector {
 
         if !fanActualKeys.isEmpty {
             var fanReadings: [FanReading] = []
+            fanReadings.reserveCapacity(fanActualKeys.count)
             for item in fanActualKeys {
                 if let rpmVal = readNumeric(item.key), rpmVal >= 0 && rpmVal < 12000 {
                     let label = fanActualKeys.count > 1 ? "风扇 #\(item.index + 1)" : "散热风扇"
@@ -219,44 +224,40 @@ final class ThermalCollector {
             snap.fans = fanReadings
         }
 
-        let pVals = readGroup(pCoreKeys)
-        let eVals = readGroup(eCoreKeys)
-        let gVals = readGroup(gpuKeys)
-        let sVals = readGroup(ssdKeys)
-        let bVals = readGroup(batteryKeys)
+        let pStat = readGroupStats(pCoreKeys)
+        let eStat = readGroupStats(eCoreKeys)
+        let gStat = readGroupStats(gpuKeys)
+        let sStat = readGroupStats(ssdKeys)
+        let bStat = readGroupStats(batteryKeys)
 
-        let allCPU = pVals + eVals
-        if !allCPU.isEmpty {
-            snap.cpuAvgCelsius = allCPU.reduce(0, +) / Double(allCPU.count)
-            snap.cpuMaxCelsius = allCPU.max() ?? snap.cpuAvgCelsius
+        let cpuCount = pStat.count + eStat.count
+        if cpuCount > 0 {
+            snap.cpuAvgCelsius = (pStat.sum + eStat.sum) / Double(cpuCount)
+            snap.cpuMaxCelsius = max(pStat.maxVal, eStat.maxVal)
             snap.isAvailable = true
         } else {
-            let fb = readGroup(fallbackCPUKeys)
-            if !fb.isEmpty {
-                snap.cpuAvgCelsius = fb.reduce(0, +) / Double(fb.count)
-                snap.cpuMaxCelsius = fb.max() ?? snap.cpuAvgCelsius
+            let fbStat = readGroupStats(fallbackCPUKeys)
+            if fbStat.count > 0 {
+                snap.cpuAvgCelsius = fbStat.sum / Double(fbStat.count)
+                snap.cpuMaxCelsius = fbStat.maxVal
                 snap.isAvailable = true
             }
         }
 
-        if !pVals.isEmpty {
-            let avg = pVals.reduce(0, +) / Double(pVals.count)
-            readings.append(SensorReading(id: "pcore", label: "CPU 性能核", celsius: avg))
+        if pStat.count > 0 {
+            readings.append(SensorReading(id: "pcore", label: "CPU 性能核", celsius: pStat.sum / Double(pStat.count)))
         }
-        if !eVals.isEmpty {
-            let avg = eVals.reduce(0, +) / Double(eVals.count)
-            readings.append(SensorReading(id: "ecore", label: "CPU 能效核", celsius: avg))
+        if eStat.count > 0 {
+            readings.append(SensorReading(id: "ecore", label: "CPU 能效核", celsius: eStat.sum / Double(eStat.count)))
         }
-        if !gVals.isEmpty {
-            let avg = gVals.reduce(0, +) / Double(gVals.count)
-            readings.append(SensorReading(id: "gpu", label: "GPU 核心", celsius: avg))
+        if gStat.count > 0 {
+            readings.append(SensorReading(id: "gpu", label: "GPU 核心", celsius: gStat.sum / Double(gStat.count)))
         }
-        if !sVals.isEmpty {
-            let avg = sVals.reduce(0, +) / Double(sVals.count)
-            readings.append(SensorReading(id: "ssd", label: "SSD 储存", celsius: avg))
+        if sStat.count > 0 {
+            readings.append(SensorReading(id: "ssd", label: "SSD 储存", celsius: sStat.sum / Double(sStat.count)))
         }
-        if !bVals.isEmpty {
-            snap.batteryCelsius = bVals.reduce(0, +) / Double(bVals.count)
+        if bStat.count > 0 {
+            snap.batteryCelsius = bStat.sum / Double(bStat.count)
         }
 
         snap.sensors = readings
@@ -271,11 +272,17 @@ final class ThermalCollector {
         return CachedSensorKey(key: inp.key, dataSize: info.dataSize, dataType: info.dataType)
     }
 
-    private func readGroup(_ keys: [CachedSensorKey]) -> [Double] {
-        keys.compactMap { k in
-            guard let v = readNumeric(k), v > 15 && v < 115 else { return nil }
-            return v
+    private func readGroupStats(_ keys: [CachedSensorKey]) -> (sum: Double, maxVal: Double, count: Int) {
+        var sum = 0.0
+        var maxVal = 0.0
+        var count = 0
+        for k in keys {
+            guard let v = readNumeric(k), v > 15 && v < 115 else { continue }
+            sum += v
+            if v > maxVal { maxVal = v }
+            count += 1
         }
+        return (sum, maxVal, count)
     }
 
     private func readNumeric(_ cached: CachedSensorKey) -> Double? {
@@ -284,17 +291,22 @@ final class ThermalCollector {
         inp.dataSize = cached.dataSize
         inp.data8 = 5 // kSMCReadKey
         guard let out = callSMC(&inp), out.result == 0 else { return nil }
-        let bytes = withUnsafeBytes(of: out.bytes) { Array($0.prefix(Int(cached.dataSize))) }
-        if cached.dataType == fltType, bytes.count == 4 {
-            return Double(bytes.withUnsafeBytes { $0.load(as: Float.self) })
-        } else if cached.dataType == sp78Type, bytes.count == 2 {
-            let raw = (Int16(bytes[0]) << 8) | Int16(bytes[1])
-            return Double(raw) / 256.0
-        } else if cached.dataType == fpe2Type, bytes.count == 2 {
-            let raw = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
-            return Double(raw) / 4.0
+        return withUnsafeBytes(of: out.bytes) { raw -> Double? in
+            if cached.dataType == fltType, cached.dataSize == 4, raw.count >= 4 {
+                var bits: UInt32 = 0
+                _ = withUnsafeMutableBytes(of: &bits) { raw.copyBytes(to: $0, from: 0..<4) }
+                return Double(Float(bitPattern: UInt32(littleEndian: bits)))
+            } else if cached.dataType == sp78Type, cached.dataSize == 2, raw.count >= 2 {
+                let hi = Int16(raw[0]) << 8
+                let lo = Int16(raw[1])
+                return Double(hi | lo) / 256.0
+            } else if cached.dataType == fpe2Type, cached.dataSize == 2, raw.count >= 2 {
+                let hi = UInt16(raw[0]) << 8
+                let lo = UInt16(raw[1])
+                return Double(hi | lo) / 4.0
+            }
+            return nil
         }
-        return nil
     }
 
     private func readRawKey(_ keyStr: String) -> (UInt32, [UInt8])? {

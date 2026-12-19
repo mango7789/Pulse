@@ -31,6 +31,7 @@ final class KeystrokeMonitor {
     private var isDirty: Bool = false
     private var saveWorkItem: DispatchWorkItem?
     private var isAuthorized: Bool = false
+    private var cachedSnapshot: KeystrokeSnapshot? = nil
 
     private static let dayKeyFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -64,18 +65,23 @@ final class KeystrokeMonitor {
     }
 
     func stop() {
-        flushIfNeeded()
+        flushSynchronously()
         detachTap()
     }
 
     func refreshAuthorizationAndAttachIfNeeded() {
         let granted = CGPreflightListenEventAccess()
+        let nextAuth: Bool
         if granted {
             attachTapIfNeeded()
-            isAuthorized = (eventTap != nil)
+            nextAuth = (eventTap != nil)
         } else {
             detachTap()
-            isAuthorized = false
+            nextAuth = false
+        }
+        if nextAuth != isAuthorized {
+            isAuthorized = nextAuth
+            cachedSnapshot = nil
         }
     }
 
@@ -90,6 +96,9 @@ final class KeystrokeMonitor {
     func snapshot() -> KeystrokeSnapshot {
         let now = Date()
         ensureCurrentDay(now: now)
+        if let hit = cachedSnapshot {
+            return hit
+        }
 
         let todayCount = dailyCounts[cachedTodayKey] ?? 0
         let cal = Calendar.current
@@ -119,13 +128,15 @@ final class KeystrokeMonitor {
             avg = Int((Double(completedTotal) / Double(completedDays.count)).rounded())
         }
 
-        return KeystrokeSnapshot(
+        let snap = KeystrokeSnapshot(
             isAuthorized: isAuthorized,
             todayCount: todayCount,
             dailyAverage: avg,
             totalCount: total,
             recentDays: recent
         )
+        cachedSnapshot = snap
+        return snap
     }
 
     func flushIfNeeded() {
@@ -138,6 +149,14 @@ final class KeystrokeMonitor {
         DispatchQueue.global(qos: .utility).async {
             Self.writeToDisk(snapshotToSave, url: url)
         }
+    }
+
+    func flushSynchronously() {
+        saveWorkItem?.cancel()
+        saveWorkItem = nil
+        guard isDirty else { return }
+        isDirty = false
+        Self.writeToDisk(dailyCounts, url: storageURL)
     }
 
     // MARK: - Listen-Only CGEventTap Setup
@@ -229,6 +248,7 @@ final class KeystrokeMonitor {
         let now = Date()
         ensureCurrentDay(now: now)
         dailyCounts[cachedTodayKey, default: 0] += 1
+        cachedSnapshot = nil
         isDirty = true
         scheduleDebouncedSave()
     }
@@ -245,6 +265,7 @@ final class KeystrokeMonitor {
         let next = cal.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86400)
         cachedTodayKey = Self.dayKeyFormatter.string(from: start)
         cachedDayEndEpoch = next.timeIntervalSince1970
+        cachedSnapshot = nil
     }
 
     private func scheduleDebouncedSave() {

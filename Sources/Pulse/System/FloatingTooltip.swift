@@ -56,14 +56,18 @@ private final class TooltipCanvasView: NSView {
 final class FloatingTooltip {
     static let shared = FloatingTooltip()
 
-    private let panel: NSPanel
-    private let canvasView: TooltipCanvasView
+    private var panel: NSPanel?
+    private var canvasView: TooltipCanvasView?
     private var currentOwnerID: String?
     private var lastSignature: String = ""
 
-    private init() {
-        let cv = TooltipCanvasView(frame: .zero)
+    private init() {}
 
+    private func ensurePanel() -> (NSPanel, TooltipCanvasView) {
+        if let p = panel, let cv = canvasView {
+            return (p, cv)
+        }
+        let cv = TooltipCanvasView(frame: .zero)
         let p = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 100, height: 24),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -81,6 +85,7 @@ final class FloatingTooltip {
 
         self.panel = p
         self.canvasView = cv
+        return (p, cv)
     }
 
     func show(
@@ -120,17 +125,18 @@ final class FloatingTooltip {
             return TooltipDetailLine(singleLine, color: line.color, bold: line.bold)
         }
 
+        let (activePanel, activeCanvas) = ensurePanel()
         let sig = "v2|\(isDark)|" + sanitizedLines.map { "\($0.bold ? 1 : 0):\($0.text)" }.joined(separator: "\n")
         let winW: CGFloat
         let winH: CGFloat
 
-        if panel.isVisible && currentOwnerID == ownerID && lastSignature == sig {
-            winW = panel.frame.width
-            winH = panel.frame.height
+        if activePanel.isVisible && currentOwnerID == ownerID && lastSignature == sig {
+            winW = activePanel.frame.width
+            winH = activePanel.frame.height
         } else {
             currentOwnerID = ownerID
             lastSignature = sig
-            applyPanelChrome(isDark: isDark)
+            applyPanelChrome(canvasView: activeCanvas, isDark: isDark)
 
             let defaultColor = primaryTextColor(isDark: isDark)
             let padX: CGFloat = 10.0
@@ -167,16 +173,16 @@ final class FloatingTooltip {
             winW = maxLineW + padX * 2
             winH = curY + padY
 
-            canvasView.preparedLines = prepared
-            canvasView.frame = NSRect(x: 0, y: 0, width: winW, height: winH)
-            panel.setContentSize(NSSize(width: winW, height: winH))
-            canvasView.needsDisplay = true
+            activeCanvas.preparedLines = prepared
+            activeCanvas.frame = NSRect(x: 0, y: 0, width: winW, height: winH)
+            activePanel.setContentSize(NSSize(width: winW, height: winH))
+            activeCanvas.needsDisplay = true
         }
 
-        positionAndOrderFront(winW: winW, winH: winH, placement: placement)
+        positionAndOrderFront(panel: activePanel, winW: winW, winH: winH, placement: placement)
     }
 
-    private func applyPanelChrome(isDark: Bool) {
+    private func applyPanelChrome(canvasView: TooltipCanvasView, isDark: Bool) {
         if isDark {
             canvasView.fillColor = NSColor(calibratedRed: 0.08, green: 0.12, blue: 0.20, alpha: 0.97)
             canvasView.strokeColor = NSColor.white.withAlphaComponent(0.18)
@@ -192,7 +198,7 @@ final class FloatingTooltip {
             : NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
     }
 
-    private func positionAndOrderFront(winW: CGFloat, winH: CGFloat, placement: TooltipPlacement) {
+    private func positionAndOrderFront(panel: NSPanel, winW: CGFloat, winH: CGFloat, placement: TooltipPlacement) {
         let mouse = NSEvent.mouseLocation
         var originX: CGFloat
         var originY: CGFloat
@@ -234,8 +240,17 @@ final class FloatingTooltip {
         }
         currentOwnerID = nil
         lastSignature = ""
-        if panel.isVisible {
-            panel.orderOut(nil)
+        if let p = panel, p.isVisible {
+            p.orderOut(nil)
         }
+    }
+
+    func releaseIdleResources() {
+        hide()
+        canvasView?.preparedLines.removeAll(keepingCapacity: false)
+        panel?.contentView = nil
+        panel?.close()
+        panel = nil
+        canvasView = nil
     }
 }

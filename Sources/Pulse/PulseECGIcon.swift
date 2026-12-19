@@ -32,6 +32,38 @@ enum PulseECGIcon {
                     )
                 }
             }
+            if hasClaude && !hasGemini {
+                // Blended GPT Emerald -> Claude Warm Amber
+                if isDark {
+                    return WavePalette(
+                        baseTrack: NSColor(calibratedRed: 0.52, green: 0.64, blue: 0.34, alpha: 0.72),
+                        midGlow: NSColor(calibratedRed: 0.16, green: 0.86, blue: 0.56, alpha: 1.0),
+                        crestPeak: NSColor(calibratedRed: 0.99, green: 0.68, blue: 0.34, alpha: 1.0)
+                    )
+                } else {
+                    return WavePalette(
+                        baseTrack: NSColor(calibratedRed: 0.38, green: 0.48, blue: 0.22, alpha: 0.52),
+                        midGlow: NSColor(calibratedRed: 0.03, green: 0.62, blue: 0.41, alpha: 1.0),
+                        crestPeak: NSColor(calibratedRed: 0.86, green: 0.45, blue: 0.14, alpha: 1.0)
+                    )
+                }
+            }
+            if hasClaude && hasGPT && hasGemini {
+                // Tri-provider Emerald + Violet -> Warm Amber crest
+                if isDark {
+                    return WavePalette(
+                        baseTrack: NSColor(calibratedRed: 0.58, green: 0.52, blue: 0.72, alpha: 0.74),
+                        midGlow: NSColor(calibratedRed: 0.24, green: 0.84, blue: 0.68, alpha: 1.0),
+                        crestPeak: NSColor(calibratedRed: 0.99, green: 0.66, blue: 0.38, alpha: 1.0)
+                    )
+                } else {
+                    return WavePalette(
+                        baseTrack: NSColor(calibratedRed: 0.44, green: 0.38, blue: 0.58, alpha: 0.54),
+                        midGlow: NSColor(calibratedRed: 0.06, green: 0.58, blue: 0.52, alpha: 1.0),
+                        crestPeak: NSColor(calibratedRed: 0.86, green: 0.44, blue: 0.16, alpha: 1.0)
+                    )
+                }
+            }
             // Blended GPT Emerald -> Gemini Violet (or multi-provider)
             if isDark {
                 return WavePalette(

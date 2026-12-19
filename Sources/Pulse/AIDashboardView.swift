@@ -1,9 +1,19 @@
 import AppKit
 import SwiftUI
 
-// MARK: - High-Chroma Proportional GPT (Emerald) <-> Gemini (Violet) Color Mixer
+// MARK: - High-Chroma Proportional Tri-Provider (GPT Emerald / Gemini Violet / Claude Amber) Color Mixer
 
 private enum AIProviderBlend {
+    private struct RGB {
+        let r: CGFloat
+        let g: CGFloat
+        let b: CGFloat
+
+        func nsColor(alpha: CGFloat = 1.0) -> NSColor {
+            NSColor(calibratedRed: r, green: g, blue: b, alpha: alpha)
+        }
+    }
+
     static func nsEmerald(isDark: Bool) -> NSColor {
         isDark
             ? NSColor(calibratedRed: 0.133, green: 0.773, blue: 0.545, alpha: 1.0)
@@ -18,35 +28,48 @@ private enum AIProviderBlend {
 
     static func nsAmber(isDark: Bool) -> NSColor {
         isDark
-            ? NSColor(calibratedRed: 0.955, green: 0.575, blue: 0.285, alpha: 1.0)
-            : NSColor(calibratedRed: 0.835, green: 0.425, blue: 0.135, alpha: 1.0)
+            ? NSColor(calibratedRed: 0.960, green: 0.595, blue: 0.215, alpha: 1.0)
+            : NSColor(calibratedRed: 0.845, green: 0.445, blue: 0.105, alpha: 1.0)
     }
 
-    /// Blends GPT (Emerald) and Gemini (Violet) along a direct Emerald -> Jade -> Plum-Indigo -> Amethyst -> Violet curve
-    /// without passing through sky/royal blue, so mixed states clearly read as Green + Purple.
-    static func mixNSColor(gpt: Double, gemini: Double, isDark: Bool, defaultFilter: ProviderFilter = .all) -> NSColor {
-        if defaultFilter == .claude {
-            return nsAmber(isDark: isDark)
+    /// Blends GPT (Emerald), Gemini (Violet), and Claude (Amber) along high-chroma curves without collapsing into grey.
+    static func mixNSColor(
+        gpt: Double,
+        gemini: Double,
+        claude: Double = 0,
+        isDark: Bool,
+        defaultFilter: ProviderFilter = .all
+    ) -> NSColor {
+        switch defaultFilter {
+        case .gpt: return nsEmerald(isDark: isDark)
+        case .gemini: return nsViolet(isDark: isDark)
+        case .claude: return nsAmber(isDark: isDark)
+        case .all: break
         }
-        let gVal = max(0, gpt)
-        let mVal = max(0, gemini)
-        let sum = gVal + mVal
-        if sum <= 0 {
-            switch defaultFilter {
-            case .gpt: return nsEmerald(isDark: isDark)
-            case .gemini: return nsViolet(isDark: isDark)
-            case .claude: return nsAmber(isDark: isDark)
-            case .all:
-                return mixByRatio(0.5, isDark: isDark)
-            }
+        let g = max(0, gpt)
+        let m = max(0, gemini)
+        let c = max(0, claude)
+        if g <= 0 && m <= 0 && c <= 0 {
+            return sampleGptGemini(0.5, isDark: isDark).nsColor()
         }
-        return mixByRatio(mVal / sum, isDark: isDark)
+        let gW = g > 0 ? pow(g, 0.55) : 0
+        let mW = m > 0 ? pow(m, 0.55) : 0
+        let cW = c > 0 ? pow(c, 0.55) : 0
+        let sumW = gW + mW + cW
+        guard sumW > 0 else { return sampleGptGemini(0.5, isDark: isDark).nsColor() }
+        return sampleTriWeights(u: gW / sumW, v: mW / sumW, w: cW / sumW, isDark: isDark)
     }
 
-    /// Perceptual dual-provider blend for heatmap cells where GPT batch volume may be 10x-50x larger than Gemini:
-    /// pure single-provider cells keep pure Emerald or pure Violet; dual-active cells compress volume ratio (`x^0.42`)
-    /// so Gemini presence is always visibly reflected as a purple-shifted hue.
-    static func heatmapCellNSColor(gpt: Double, gemini: Double, claude: Double = 0, isDark: Bool, filter: ProviderFilter) -> NSColor {
+    /// Perceptual tri-provider blend for heatmap cells where one provider's batch volume may be 10x-50x larger:
+    /// pure single-provider cells keep pure Emerald, Violet, or Amber; multi-provider cells compress volume ratios (`x^0.42`)
+    /// with a minimum presence floor so every active provider visibly shifts the cell hue.
+    static func heatmapCellNSColor(
+        gpt: Double,
+        gemini: Double,
+        claude: Double = 0,
+        isDark: Bool,
+        filter: ProviderFilter
+    ) -> NSColor {
         switch filter {
         case .gpt:
             return nsEmerald(isDark: isDark)
@@ -58,48 +81,136 @@ private enum AIProviderBlend {
             let g = max(0, gpt)
             let m = max(0, gemini)
             let c = max(0, claude)
-            if g <= 0 && m <= 0 && c > 0 { return nsAmber(isDark: isDark) }
-            if g <= 0 && m <= 0 { return mixByRatio(0.5, isDark: isDark) }
-            if g <= 0 { return nsViolet(isDark: isDark) }
-            if m <= 0 { return nsEmerald(isDark: isDark) }
-            let gW = pow(g, 0.42)
-            let mW = pow(m, 0.42)
-            let ratio = min(0.86, max(0.24, mW / (gW + mW)))
-            return mixByRatio(ratio, isDark: isDark)
+            let activeCount = (g > 0 ? 1 : 0) + (m > 0 ? 1 : 0) + (c > 0 ? 1 : 0)
+            if activeCount == 0 {
+                return sampleGptGemini(0.5, isDark: isDark).nsColor()
+            }
+            if activeCount == 1 {
+                if g > 0 { return nsEmerald(isDark: isDark) }
+                if m > 0 { return nsViolet(isDark: isDark) }
+                return nsAmber(isDark: isDark)
+            }
+            let gW = g > 0 ? pow(g, 0.42) : 0
+            let mW = m > 0 ? pow(m, 0.42) : 0
+            let cW = c > 0 ? pow(c, 0.42) : 0
+            let sumW = max(1e-9, gW + mW + cW)
+            let floorVal = activeCount == 2 ? 0.22 : 0.16
+            let span = 1.0 - Double(activeCount) * floorVal
+            let u = g > 0 ? (floorVal + span * (gW / sumW)) : 0
+            let v = m > 0 ? (floorVal + span * (mW / sumW)) : 0
+            let w = c > 0 ? (floorVal + span * (cW / sumW)) : 0
+            return sampleTriWeights(u: u, v: v, w: w, isDark: isDark)
         }
     }
 
-    static func mixColor(gpt: Double, gemini: Double, isDark: Bool, defaultFilter: ProviderFilter = .all) -> Color {
-        Color(nsColor: mixNSColor(gpt: gpt, gemini: gemini, isDark: isDark, defaultFilter: defaultFilter))
+    static func mixColor(
+        gpt: Double,
+        gemini: Double,
+        claude: Double = 0,
+        isDark: Bool,
+        defaultFilter: ProviderFilter = .all
+    ) -> Color {
+        Color(nsColor: mixNSColor(gpt: gpt, gemini: gemini, claude: claude, isDark: isDark, defaultFilter: defaultFilter))
     }
 
-    static func mixByRatio(_ geminiRatio: Double, isDark: Bool) -> NSColor {
-        let t = max(0.0, min(1.0, geminiRatio))
-        let stops: [(r: CGFloat, g: CGFloat, b: CGFloat)] = isDark
-            ? [
-                (0.133, 0.773, 0.545), // 0.00 Pure GPT Emerald (#22C58B)
-                (0.210, 0.720, 0.650), // 0.25 Emerald-Jade
-                (0.415, 0.615, 0.840), // 0.50 Balanced Sage-Amethyst
-                (0.575, 0.565, 0.945), // 0.75 Soft Amethyst
-                (0.685, 0.545, 0.990)  // 1.00 Pure Gemini Violet (#AF8BFC)
-            ]
-            : [
-                (0.020, 0.588, 0.412), // 0.00 Pure GPT Emerald (#059669)
-                (0.095, 0.540, 0.560), // 0.25 Deep Jade
-                (0.305, 0.435, 0.785), // 0.50 Balanced Slate-Amethyst
-                (0.455, 0.375, 0.905), // 0.75 Rich Amethyst
-                (0.545, 0.345, 0.965)  // 1.00 Pure Gemini Violet (#8B58F6)
-            ]
-
+    private static func sampleStops(_ tRaw: Double, stops: [RGB]) -> RGB {
+        let t = max(0.0, min(1.0, tRaw))
         let scaled = CGFloat(t) * CGFloat(stops.count - 1)
         let idx = min(Int(scaled), stops.count - 2)
         let frac = scaled - CGFloat(idx)
         let a = stops[idx]
         let b = stops[idx + 1]
+        return RGB(
+            r: a.r + (b.r - a.r) * frac,
+            g: a.g + (b.g - a.g) * frac,
+            b: a.b + (b.b - a.b) * frac
+        )
+    }
+
+    private static func sampleGptGemini(_ geminiRatio: Double, isDark: Bool) -> RGB {
+        let stops: [RGB] = isDark
+            ? [
+                RGB(r: 0.133, g: 0.773, b: 0.545), // 0.00 Pure GPT Emerald (#22C58B)
+                RGB(r: 0.210, g: 0.720, b: 0.650), // 0.25 Emerald-Jade
+                RGB(r: 0.415, g: 0.615, b: 0.840), // 0.50 Balanced Sage-Amethyst
+                RGB(r: 0.575, g: 0.565, b: 0.945), // 0.75 Soft Amethyst
+                RGB(r: 0.685, g: 0.545, b: 0.990)  // 1.00 Pure Gemini Violet (#AF8BFC)
+            ]
+            : [
+                RGB(r: 0.020, g: 0.588, b: 0.412), // 0.00 Pure GPT Emerald (#059669)
+                RGB(r: 0.095, g: 0.540, b: 0.560), // 0.25 Deep Jade
+                RGB(r: 0.305, g: 0.435, b: 0.785), // 0.50 Balanced Slate-Amethyst
+                RGB(r: 0.455, g: 0.375, b: 0.905), // 0.75 Rich Amethyst
+                RGB(r: 0.545, g: 0.345, b: 0.965)  // 1.00 Pure Gemini Violet (#8B58F6)
+            ]
+        return sampleStops(geminiRatio, stops: stops)
+    }
+
+    private static func sampleGeminiClaude(_ claudeRatio: Double, isDark: Bool) -> RGB {
+        let stops: [RGB] = isDark
+            ? [
+                RGB(r: 0.685, g: 0.545, b: 0.990), // 0.00 Pure Gemini Violet (#AF8BFC)
+                RGB(r: 0.840, g: 0.550, b: 0.710), // 0.25 Warm Amethyst-Amber
+                RGB(r: 0.920, g: 0.565, b: 0.485), // 0.50 Sunset Amber-Coral
+                RGB(r: 0.950, g: 0.580, b: 0.330), // 0.75 Rich Terracotta-Amber
+                RGB(r: 0.960, g: 0.595, b: 0.215)  // 1.00 Pure Claude Amber
+            ]
+            : [
+                RGB(r: 0.545, g: 0.345, b: 0.965), // 0.00 Pure Gemini Violet (#8B58F6)
+                RGB(r: 0.720, g: 0.370, b: 0.635), // 0.25 Warm Plum-Amber
+                RGB(r: 0.810, g: 0.400, b: 0.405), // 0.50 Sunset Terracotta-Coral
+                RGB(r: 0.835, g: 0.425, b: 0.235), // 0.75 Rich Ochre-Coral
+                RGB(r: 0.845, g: 0.445, b: 0.105)  // 1.00 Pure Claude Amber
+            ]
+        return sampleStops(claudeRatio, stops: stops)
+    }
+
+    private static func sampleGptClaude(_ claudeRatio: Double, isDark: Bool) -> RGB {
+        let stops: [RGB] = isDark
+            ? [
+                RGB(r: 0.133, g: 0.773, b: 0.545), // 0.00 Pure GPT Emerald (#22C58B)
+                RGB(r: 0.435, g: 0.770, b: 0.405), // 0.25 Warm Spring-Lime
+                RGB(r: 0.725, g: 0.730, b: 0.295), // 0.50 Citrine Gold
+                RGB(r: 0.885, g: 0.660, b: 0.245), // 0.75 Golden Amber
+                RGB(r: 0.960, g: 0.595, b: 0.215)  // 1.00 Pure Claude Amber
+            ]
+            : [
+                RGB(r: 0.020, g: 0.588, b: 0.412), // 0.00 Pure GPT Emerald (#059669)
+                RGB(r: 0.310, g: 0.590, b: 0.275), // 0.25 Moss-Lime
+                RGB(r: 0.595, g: 0.545, b: 0.165), // 0.50 Warm Olive-Gold
+                RGB(r: 0.755, g: 0.490, b: 0.130), // 0.75 Ochre-Gold
+                RGB(r: 0.845, g: 0.445, b: 0.105)  // 1.00 Pure Claude Amber
+            ]
+        return sampleStops(claudeRatio, stops: stops)
+    }
+
+    private static func sampleTriWeights(u: Double, v: Double, w: Double, isDark: Bool) -> NSColor {
+        if v <= 0 && w <= 0 { return nsEmerald(isDark: isDark) }
+        if u <= 0 && w <= 0 { return nsViolet(isDark: isDark) }
+        if u <= 0 && v <= 0 { return nsAmber(isDark: isDark) }
+        if w <= 0 { return sampleGptGemini(v / (u + v), isDark: isDark).nsColor() }
+        if u <= 0 { return sampleGeminiClaude(w / (v + w), isDark: isDark).nsColor() }
+        if v <= 0 { return sampleGptClaude(w / (u + w), isDark: isDark).nsColor() }
+
+        let cGM = sampleGptGemini(v / (u + v), isDark: isDark)
+        let cMC = sampleGeminiClaude(w / (v + w), isDark: isDark)
+        let cGC = sampleGptClaude(w / (u + w), isDark: isDark)
+        let wGM = CGFloat(u * v)
+        let wMC = CGFloat(v * w)
+        let wGC = CGFloat(u * w)
+        let denom = max(1e-9, wGM + wMC + wGC)
+        let edgeR = (wGM * cGM.r + wMC * cMC.r + wGC * cGC.r) / denom
+        let edgeG = (wGM * cGM.g + wMC * cMC.g + wGC * cGC.g) / denom
+        let edgeB = (wGM * cGM.b + wMC * cMC.b + wGC * cGC.b) / denom
+
+        let bubble = CGFloat(min(1.0, 27.0 * u * v * w)) * 0.68
+        let center = isDark
+            ? RGB(r: 0.895, g: 0.575, b: 0.425)
+            : RGB(r: 0.785, g: 0.445, b: 0.315)
         return NSColor(
-            calibratedRed: a.r + (b.r - a.r) * frac,
-            green: a.g + (b.g - a.g) * frac,
-            blue: a.b + (b.b - a.b) * frac,
+            calibratedRed: edgeR * (1.0 - bubble) + center.r * bubble,
+            green: edgeG * (1.0 - bubble) + center.g * bubble,
+            blue: edgeB * (1.0 - bubble) + center.b * bubble,
             alpha: 1.0
         )
     }
@@ -125,7 +236,6 @@ private struct AIModelRowData: Identifiable, Sendable {
 }
 
 private struct ProjectDayBucket: Sendable {
-    var dateLabel: String
     var gptTokens: Int = 0
     var geminiTokens: Int = 0
     var claudeTokens: Int = 0
@@ -180,19 +290,28 @@ private struct HeatmapCellMetrics: Sendable {
 
 private struct MultiMetricHeatmap: Sendable {
     var dayLabels: [String] = []
-    var cells: [[HeatmapCellMetrics]] = [] // [day][slot 0..<6]
+    var flatCells: [HeatmapCellMetrics] = [] // 1D contiguous [day * 6 + slot] (1 heap block instead of 265)
     var maxTokens: Double = 0
     var maxRequests: Double = 0
     var maxCosts: Double = 0
     var maxGptTokens: Double = 0
     var maxGeminiTokens: Double = 0
+    var maxClaudeTokens: Double = 0
     var maxGptRequests: Double = 0
     var maxGeminiRequests: Double = 0
+    var maxClaudeRequests: Double = 0
     var maxGptCosts: Double = 0
     var maxGeminiCosts: Double = 0
+    var maxClaudeCosts: Double = 0
     var dayTokens: [DualSplitValue] = []
     var dayRequests: [DualSplitValue] = []
     var dayCosts: [DualSplitValue] = []
+
+    @inline(__always)
+    func cell(day: Int, slot: Int) -> HeatmapCellMetrics {
+        let idx = day * 6 + slot
+        return (idx >= 0 && idx < flatCells.count) ? flatCells[idx] : HeatmapCellMetrics()
+    }
 }
 
 private struct AIDashboardComputed: Sendable {
@@ -231,20 +350,29 @@ private struct AIDashboardComputed: Sendable {
     var models: [AIModelRowData] = []
     var projects: [AIProjectUsageRow] = []
 
+    private static func formatMonthDay(_ date: Date, calendar: Calendar) -> String {
+        let comps = calendar.dateComponents([.month, .day], from: date)
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return String(format: "%02d/%02d", m, d)
+    }
+
+    private static func formatHourBucket(_ date: Date, calendar: Calendar) -> String {
+        let h = calendar.component(.hour, from: date)
+        return String(format: "%02d:00", h)
+    }
+
     static func compute(
-        rangeRecords: [RequestRecord],
-        allProviderRecords: [RequestRecord],
+        batches: [RecordBatch],
         timeRange: TimeRangeFilter,
+        providerFilter: ProviderFilter,
+        remoteStartEpochs: [UInt16: Double],
         customNames: [String: String]
     ) -> AIDashboardComputed {
         var out = AIDashboardComputed()
         let now = Date()
         let cal = Calendar.current
         let today = cal.startOfDay(for: now)
-        let dayFmt = DateFormatter()
-        dayFmt.dateFormat = "MM/dd"
-        let hourFmt = DateFormatter()
-        hourFmt.dateFormat = "HH:00"
 
         let bucketCount: Int
         let isHourlyTrend: Bool
@@ -266,12 +394,12 @@ private struct AIDashboardComputed: Sendable {
             for i in 0..<bucketCount {
                 let hoursAgo = (bucketCount - 1) - i
                 let d = now.addingTimeInterval(-Double(hoursAgo) * 3600.0)
-                bLabels.append(hourFmt.string(from: d))
+                bLabels.append(formatHourBucket(d, calendar: cal))
             }
         } else {
             for i in 0..<bucketCount {
                 let d = cal.date(byAdding: .day, value: i - (bucketCount - 1), to: today) ?? today
-                bLabels.append(dayFmt.string(from: d))
+                bLabels.append(formatMonthDay(d, calendar: cal))
             }
         }
         out.bucketLabels = bLabels
@@ -284,16 +412,17 @@ private struct AIDashboardComputed: Sendable {
         var totalCharge = Pricing.Charge()
         var gptCharge = Pricing.Charge()
         var geminiCharge = Pricing.Charge()
+        var claudeCharge = Pricing.Charge()
         var tpsSum = 0.0
         var tpsCount = 0
 
         struct ModelKey: Hashable {
             let provider: AIProvider
-            let model: String
+            let modelID: UInt32
         }
         struct ModelAcc {
             var provider: AIProvider
-            var model: String
+            var modelID: UInt32
             var tokens: Int = 0
             var costUSD: Double = 0
             var requests: Int = 0
@@ -302,18 +431,14 @@ private struct AIDashboardComputed: Sendable {
 
         struct ProjectGroupKey: Hashable {
             let base: String
-            let host: String?
+            let hostID: UInt16
             let unassignedBucket: Int8
         }
         let projStripDays = 18
-        let projDayLabels: [String] = (0..<projStripDays).map { i in
-            let d = cal.date(byAdding: .day, value: i - (projStripDays - 1), to: today) ?? today
-            return dayFmt.string(from: d)
-        }
 
         struct ProjAcc {
             var name: String
-            var host: String?
+            var hostID: UInt16
             var gptTokens: Int = 0
             var geminiTokens: Int = 0
             var claudeTokens: Int = 0
@@ -321,12 +446,12 @@ private struct AIDashboardComputed: Sendable {
             var geminiCostUSD: Double = 0
             var claudeCostUSD: Double = 0
             var requests: Int = 0
-            var firstActiveAt: Date
-            var lastActiveAt: Date
+            var firstActiveEpoch: Double
+            var lastActiveEpoch: Double
             var daily: [ProjectDayBucket]
         }
         var projMap: [ProjectGroupKey: ProjAcc] = [:]
-        var projMetaCache: [Project: (name: String, base: String, isUnassigned: Bool)] = [:]
+        var projMetaCache: [UInt32: (name: String, base: String, isUnassigned: Bool)] = [:]
 
         let nowEpoch = now.timeIntervalSince1970
         let todayStart = today.timeIntervalSince1970
@@ -338,213 +463,238 @@ private struct AIDashboardComputed: Sendable {
             return (Int(-dFloor), slot)
         }
 
-        for r in rangeRecords {
-            out.inputTokens += r.inputTokens
-            out.outputTokens += r.outputTokens
-            out.cachedTokens += r.cachedTokens
-            out.requestCount += r.requestCount
-
-            let charge = calc.charge(for: r)
-            totalCharge.add(charge)
-
-            let isGPT = (r.provider == .gpt)
-            if isGPT {
-                out.gptRequests += r.requestCount
-                out.gptInputTokens += r.inputTokens
-                out.gptOutputTokens += r.outputTokens
-                out.gptCachedTokens += r.cachedTokens
-                gptCharge.add(charge)
-            } else if r.provider == .gemini {
-                out.geminiRequests += r.requestCount
-                out.geminiInputTokens += r.inputTokens
-                out.geminiOutputTokens += r.outputTokens
-                out.geminiCachedTokens += r.cachedTokens
-                geminiCharge.add(charge)
-            } else if r.provider == .claude {
-                out.claudeRequests += r.requestCount
-                out.claudeInputTokens += r.inputTokens
-                out.claudeOutputTokens += r.outputTokens
-                out.claudeCachedTokens += r.cachedTokens
-                out.claudeCostUSD += charge.usd
-            }
-
-            if let tps = r.tps {
-                let samples = r.measuredRequestCount ?? r.requestCount
-                tpsSum += tps * Double(samples)
-                tpsCount += samples
-            }
-
-            let epoch = r.timestamp.timeIntervalSince1970
-            let (dayDiff, _) = dayDiffAndSlot(epoch)
-
-            let bucketIdx: Int?
-            if isHourlyTrend {
-                let hoursAgo = Int(floor((nowEpoch - epoch) / 3600.0))
-                bucketIdx = (hoursAgo >= 0 && hoursAgo < bucketCount) ? ((bucketCount - 1) - hoursAgo) : nil
-            } else {
-                bucketIdx = (dayDiff >= 0 && dayDiff < bucketCount) ? ((bucketCount - 1) - dayDiff) : nil
-            }
-            if let idx = bucketIdx {
-                if isGPT {
-                    tReqs[idx].gpt += Double(r.requestCount)
-                    tToks[idx].gpt += Double(r.totalTokens)
-                    tCosts[idx].gpt += charge.usd
-                } else {
-                    tReqs[idx].gemini += Double(r.requestCount)
-                    tToks[idx].gemini += Double(r.totalTokens)
-                    tCosts[idx].gemini += charge.usd
+        var earliestEpoch = todayStart
+        var sawAnyProviderRecord = false
+        for batch in batches {
+            for r in batch.records where providerFilter.includes(r.provider) {
+                if !sawAnyProviderRecord || r.timestampEpoch < earliestEpoch {
+                    earliestEpoch = r.timestampEpoch
+                    sawAnyProviderRecord = true
                 }
             }
-
-            let mKey = ModelKey(provider: r.provider, model: r.model)
-            var mEntry = modelMap[mKey] ?? ModelAcc(provider: r.provider, model: r.model)
-            mEntry.tokens += r.totalTokens
-            mEntry.costUSD += charge.usd
-            mEntry.requests += r.requestCount
-            modelMap[mKey] = mEntry
-
-            let meta: (name: String, base: String, isUnassigned: Bool)
-            if let cachedMeta = projMetaCache[r.project] {
-                meta = cachedMeta
-            } else {
-                let rawPath = r.projectPath ?? ""
-                let custom = rawPath.isEmpty ? nil : customNames[rawPath]
-                let rawName = (custom ?? r.projectName).trimmingCharacters(in: .whitespacesAndNewlines)
-                let unassigned = rawName.isEmpty || rawName == "未归类" || rawName == "未归属" || looksLikeUUIDOrHash(rawName)
-                let base = rawPath.isEmpty ? rawName : rawPath
-                let computedMeta = (rawName, base, unassigned)
-                projMetaCache[r.project] = computedMeta
-                meta = computedMeta
-            }
-
-            let resolvedName: String
-            let groupKey: ProjectGroupKey
-            if meta.isUnassigned {
-                switch r.provider {
-                case .gemini:
-                    resolvedName = "独立对话"
-                    groupKey = ProjectGroupKey(base: "", host: r.host, unassignedBucket: 1)
-                case .gpt:
-                    resolvedName = "Codex 对话"
-                    groupKey = ProjectGroupKey(base: "", host: r.host, unassignedBucket: 2)
-                case .claude:
-                    resolvedName = "其他对话"
-                    groupKey = ProjectGroupKey(base: "", host: r.host, unassignedBucket: 3)
-                }
-            } else {
-                resolvedName = meta.name
-                groupKey = ProjectGroupKey(base: meta.base, host: r.host, unassignedBucket: 0)
-            }
-
-            var pEntry = projMap[groupKey] ?? ProjAcc(
-                name: resolvedName,
-                host: r.host,
-                firstActiveAt: r.timestamp,
-                lastActiveAt: r.timestamp,
-                daily: projDayLabels.map { ProjectDayBucket(dateLabel: $0) }
-            )
-            pEntry.requests += r.requestCount
-            if r.timestamp < pEntry.firstActiveAt { pEntry.firstActiveAt = r.timestamp }
-            if r.timestamp > pEntry.lastActiveAt { pEntry.lastActiveAt = r.timestamp }
-
-            if isGPT {
-                pEntry.gptTokens += r.totalTokens
-                pEntry.gptCostUSD += charge.usd
-            } else if r.provider == .claude {
-                pEntry.claudeTokens += r.totalTokens
-                pEntry.claudeCostUSD += charge.usd
-            } else {
-                pEntry.geminiTokens += r.totalTokens
-                pEntry.geminiCostUSD += charge.usd
-            }
-
-            if dayDiff >= 0 && dayDiff < projStripDays {
-                let dIdx = (projStripDays - 1) - dayDiff
-                pEntry.daily[dIdx].requests += r.requestCount
-                if isGPT {
-                    pEntry.daily[dIdx].gptTokens += r.totalTokens
-                    pEntry.daily[dIdx].gptCostUSD += charge.usd
-                } else if r.provider == .claude {
-                    pEntry.daily[dIdx].claudeTokens += r.totalTokens
-                    pEntry.daily[dIdx].claudeCostUSD += charge.usd
-                } else {
-                    pEntry.daily[dIdx].geminiTokens += r.totalTokens
-                    pEntry.daily[dIdx].geminiCostUSD += charge.usd
-                }
-            }
-            projMap[groupKey] = pEntry
         }
-
-        let earliestDate = allProviderRecords.last?.timestamp ?? (allProviderRecords.map(\.timestamp).min() ?? today)
-        let earliestDay = cal.startOfDay(for: earliestDate)
+        let earliestDay = cal.startOfDay(for: Date(timeIntervalSince1970: earliestEpoch))
         let rawSpan = (cal.dateComponents([.day], from: earliestDay, to: today).day ?? 0) + 1
         let heatmapDays = max(24, min(730, rawSpan))
-
         let labels: [String] = (0..<heatmapDays).map { i in
             let d = cal.date(byAdding: .day, value: i - (heatmapDays - 1), to: today) ?? today
-            return dayFmt.string(from: d)
+            return formatMonthDay(d, calendar: cal)
         }
-        var cells = Array(repeating: Array(repeating: HeatmapCellMetrics(), count: 6), count: heatmapDays)
+        var flatCells = Array(repeating: HeatmapCellMetrics(), count: heatmapDays * 6)
         var dayToks = Array(repeating: DualSplitValue(), count: heatmapDays)
         var dayReqs = Array(repeating: DualSplitValue(), count: heatmapDays)
         var dayCosts = Array(repeating: DualSplitValue(), count: heatmapDays)
+        let startEpoch = timeRange.startDate(at: now)?.timeIntervalSince1970
+        let useRemoteRollingToday = (timeRange == .today && !remoteStartEpochs.isEmpty)
 
-        var heatCalc = Pricing.Calculator()
-        for r in allProviderRecords {
-            let (dayDiff, slot) = dayDiffAndSlot(r.timestamp.timeIntervalSince1970)
-            guard dayDiff >= 0 && dayDiff < heatmapDays else { continue }
+        @inline(__always) func accumulateHeatmap(record r: RequestRecord, dayDiff: Int, slot: Int, usd: Double) {
+            guard dayDiff >= 0 && dayDiff < heatmapDays else { return }
             let dayIdx = (heatmapDays - 1) - dayDiff
-            let usd = heatCalc.charge(for: r).usd
+            let cellIdx = dayIdx * 6 + slot
             let tok = Double(r.totalTokens)
             let req = Double(r.requestCount)
-
             if r.provider == .gpt {
-                cells[dayIdx][slot].gptTokens += tok
-                cells[dayIdx][slot].gptRequests += req
-                cells[dayIdx][slot].gptCost += usd
+                flatCells[cellIdx].gptTokens += tok
+                flatCells[cellIdx].gptRequests += req
+                flatCells[cellIdx].gptCost += usd
                 dayToks[dayIdx].gpt += tok
                 dayReqs[dayIdx].gpt += req
                 dayCosts[dayIdx].gpt += usd
             } else if r.provider == .claude {
-                cells[dayIdx][slot].claudeTokens += tok
-                cells[dayIdx][slot].claudeRequests += req
-                cells[dayIdx][slot].claudeCost += usd
+                flatCells[cellIdx].claudeTokens += tok
+                flatCells[cellIdx].claudeRequests += req
+                flatCells[cellIdx].claudeCost += usd
                 dayToks[dayIdx].claude += tok
                 dayReqs[dayIdx].claude += req
                 dayCosts[dayIdx].claude += usd
             } else {
-                cells[dayIdx][slot].geminiTokens += tok
-                cells[dayIdx][slot].geminiRequests += req
-                cells[dayIdx][slot].geminiCost += usd
+                flatCells[cellIdx].geminiTokens += tok
+                flatCells[cellIdx].geminiRequests += req
+                flatCells[cellIdx].geminiCost += usd
                 dayToks[dayIdx].gemini += tok
                 dayReqs[dayIdx].gemini += req
                 dayCosts[dayIdx].gemini += usd
             }
         }
 
-        var maxTok = 0.0, maxReq = 0.0, maxCost = 0.0
-        var maxGptTok = 0.0, maxGemTok = 0.0
-        var maxGptReq = 0.0, maxGemReq = 0.0
-        var maxGptCost = 0.0, maxGemCost = 0.0
-        for d in 0..<heatmapDays {
-            for s in 0..<6 {
-                let c = cells[d][s]
-                maxTok = max(maxTok, c.gptTokens + c.geminiTokens + c.claudeTokens)
-                maxReq = max(maxReq, c.gptRequests + c.geminiRequests + c.claudeRequests)
-                maxCost = max(maxCost, c.gptCost + c.geminiCost + c.claudeCost)
-                maxGptTok = max(maxGptTok, c.gptTokens)
-                maxGemTok = max(maxGemTok, c.geminiTokens)
-                maxGptReq = max(maxGptReq, c.gptRequests)
-                maxGemReq = max(maxGemReq, c.geminiRequests)
-                maxGptCost = max(maxGptCost, c.gptCost)
-                maxGemCost = max(maxGemCost, c.geminiCost)
+        let pool = AIInternPool.shared
+
+        for batch in batches {
+            for r in batch.records {
+                guard providerFilter.includes(r.provider) else { continue }
+
+                let charge = calc.charge(for: r)
+                let chargeUSD = charge.usd
+                let epoch = r.timestampEpoch
+                let (dayDiff, slot) = dayDiffAndSlot(epoch)
+                accumulateHeatmap(record: r, dayDiff: dayDiff, slot: slot, usd: chargeUSD)
+
+                if let cutoff = (useRemoteRollingToday && r.hostID != 0 ? remoteStartEpochs[r.hostID] : nil) ?? startEpoch,
+                   epoch < cutoff {
+                    continue
+                }
+
+                out.inputTokens += r.inputTokens
+                out.outputTokens += r.outputTokens
+                out.cachedTokens += r.cachedTokens
+                out.requestCount += r.requestCount
+                totalCharge.add(charge)
+
+                let isGPT = (r.provider == .gpt)
+                if isGPT {
+                    out.gptRequests += r.requestCount
+                    out.gptInputTokens += r.inputTokens
+                    out.gptOutputTokens += r.outputTokens
+                    out.gptCachedTokens += r.cachedTokens
+                    gptCharge.add(charge)
+                } else if r.provider == .gemini {
+                    out.geminiRequests += r.requestCount
+                    out.geminiInputTokens += r.inputTokens
+                    out.geminiOutputTokens += r.outputTokens
+                    out.geminiCachedTokens += r.cachedTokens
+                    geminiCharge.add(charge)
+                } else if r.provider == .claude {
+                    out.claudeRequests += r.requestCount
+                    out.claudeInputTokens += r.inputTokens
+                    out.claudeOutputTokens += r.outputTokens
+                    out.claudeCachedTokens += r.cachedTokens
+                    claudeCharge.add(charge)
+                }
+
+                if let tps = r.tps {
+                    let samples = r.measuredRequestCount ?? r.requestCount
+                    tpsSum += tps * Double(samples)
+                    tpsCount += samples
+                }
+
+                let bucketIdx: Int?
+                if isHourlyTrend {
+                    let hoursAgo = Int(floor((nowEpoch - epoch) / 3600.0))
+                    bucketIdx = (hoursAgo >= 0 && hoursAgo < bucketCount) ? ((bucketCount - 1) - hoursAgo) : nil
+                } else {
+                    bucketIdx = (dayDiff >= 0 && dayDiff < bucketCount) ? ((bucketCount - 1) - dayDiff) : nil
+                }
+                if let idx = bucketIdx {
+                    if isGPT {
+                        tReqs[idx].gpt += Double(r.requestCount)
+                        tToks[idx].gpt += Double(r.totalTokens)
+                        tCosts[idx].gpt += chargeUSD
+                    } else if r.provider == .claude {
+                        tReqs[idx].claude += Double(r.requestCount)
+                        tToks[idx].claude += Double(r.totalTokens)
+                        tCosts[idx].claude += chargeUSD
+                    } else {
+                        tReqs[idx].gemini += Double(r.requestCount)
+                        tToks[idx].gemini += Double(r.totalTokens)
+                        tCosts[idx].gemini += chargeUSD
+                    }
+                }
+
+                let mKey = ModelKey(provider: r.provider, modelID: r.modelID)
+                var mEntry = modelMap[mKey] ?? ModelAcc(provider: r.provider, modelID: r.modelID)
+                mEntry.tokens += r.totalTokens
+                mEntry.costUSD += chargeUSD
+                mEntry.requests += r.requestCount
+                modelMap[mKey] = mEntry
+
+                let meta: (name: String, base: String, isUnassigned: Bool)
+                if let cachedMeta = projMetaCache[r.projectID] {
+                    meta = cachedMeta
+                } else {
+                    let proj = pool.project(for: r.projectID)
+                    let rawPath = proj.projectPath ?? ""
+                    let custom = rawPath.isEmpty ? nil : customNames[rawPath]
+                    let rawName = (custom ?? proj.projectName).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let unassigned = rawName.isEmpty || rawName == "未归类" || rawName == "未归属" || looksLikeUUIDOrHash(rawName)
+                    let base = rawPath.isEmpty ? rawName : rawPath
+                    let computedMeta = (rawName, base, unassigned)
+                    projMetaCache[r.projectID] = computedMeta
+                    meta = computedMeta
+                }
+
+                let resolvedName: String
+                let groupKey: ProjectGroupKey
+                if meta.isUnassigned {
+                    switch r.provider {
+                    case .gemini:
+                        resolvedName = "独立对话"
+                        groupKey = ProjectGroupKey(base: "", hostID: r.hostID, unassignedBucket: 1)
+                    case .gpt:
+                        resolvedName = "Codex 对话"
+                        groupKey = ProjectGroupKey(base: "", hostID: r.hostID, unassignedBucket: 2)
+                    case .claude:
+                        resolvedName = "其他对话"
+                        groupKey = ProjectGroupKey(base: "", hostID: r.hostID, unassignedBucket: 3)
+                    }
+                } else {
+                    resolvedName = meta.name
+                    groupKey = ProjectGroupKey(base: meta.base, hostID: r.hostID, unassignedBucket: 0)
+                }
+
+                var pEntry = projMap[groupKey] ?? ProjAcc(
+                    name: resolvedName,
+                    hostID: r.hostID,
+                    firstActiveEpoch: epoch,
+                    lastActiveEpoch: epoch,
+                    daily: Array(repeating: ProjectDayBucket(), count: projStripDays)
+                )
+                pEntry.requests += r.requestCount
+                if epoch < pEntry.firstActiveEpoch { pEntry.firstActiveEpoch = epoch }
+                if epoch > pEntry.lastActiveEpoch { pEntry.lastActiveEpoch = epoch }
+
+                if isGPT {
+                    pEntry.gptTokens += r.totalTokens
+                    pEntry.gptCostUSD += chargeUSD
+                } else if r.provider == .claude {
+                    pEntry.claudeTokens += r.totalTokens
+                    pEntry.claudeCostUSD += chargeUSD
+                } else {
+                    pEntry.geminiTokens += r.totalTokens
+                    pEntry.geminiCostUSD += chargeUSD
+                }
+
+                if dayDiff >= 0 && dayDiff < projStripDays {
+                    let dIdx = (projStripDays - 1) - dayDiff
+                    pEntry.daily[dIdx].requests += r.requestCount
+                    if isGPT {
+                        pEntry.daily[dIdx].gptTokens += r.totalTokens
+                        pEntry.daily[dIdx].gptCostUSD += chargeUSD
+                    } else if r.provider == .claude {
+                        pEntry.daily[dIdx].claudeTokens += r.totalTokens
+                        pEntry.daily[dIdx].claudeCostUSD += chargeUSD
+                    } else {
+                        pEntry.daily[dIdx].geminiTokens += r.totalTokens
+                        pEntry.daily[dIdx].geminiCostUSD += chargeUSD
+                    }
+                }
+                projMap[groupKey] = pEntry
             }
+        }
+
+        var maxTok = 0.0, maxReq = 0.0, maxCost = 0.0
+        var maxGptTok = 0.0, maxGemTok = 0.0, maxCldTok = 0.0
+        var maxGptReq = 0.0, maxGemReq = 0.0, maxCldReq = 0.0
+        var maxGptCost = 0.0, maxGemCost = 0.0, maxCldCost = 0.0
+        for c in flatCells {
+            maxTok = max(maxTok, c.gptTokens + c.geminiTokens + c.claudeTokens)
+            maxReq = max(maxReq, c.gptRequests + c.geminiRequests + c.claudeRequests)
+            maxCost = max(maxCost, c.gptCost + c.geminiCost + c.claudeCost)
+            maxGptTok = max(maxGptTok, c.gptTokens)
+            maxGemTok = max(maxGemTok, c.geminiTokens)
+            maxCldTok = max(maxCldTok, c.claudeTokens)
+            maxGptReq = max(maxGptReq, c.gptRequests)
+            maxGemReq = max(maxGemReq, c.geminiRequests)
+            maxCldReq = max(maxCldReq, c.claudeRequests)
+            maxGptCost = max(maxGptCost, c.gptCost)
+            maxGemCost = max(maxGemCost, c.geminiCost)
+            maxCldCost = max(maxCldCost, c.claudeCost)
         }
 
         out.totalTokens = out.inputTokens + out.outputTokens
         out.estimatedCostUSD = totalCharge.usd
         out.gptCostUSD = gptCharge.usd
         out.geminiCostUSD = geminiCharge.usd
+        out.claudeCostUSD = claudeCharge.usd
         out.cacheSavedUSD = totalCharge.savings / 1_000_000_000.0
         out.avgTPS = tpsCount > 0 ? (tpsSum / Double(tpsCount)) : nil
         out.trendRequests = tReqs
@@ -553,35 +703,41 @@ private struct AIDashboardComputed: Sendable {
 
         out.heatmap = MultiMetricHeatmap(
             dayLabels: labels,
-            cells: cells,
+            flatCells: flatCells,
             maxTokens: maxTok,
             maxRequests: maxReq,
             maxCosts: maxCost,
             maxGptTokens: maxGptTok,
             maxGeminiTokens: maxGemTok,
+            maxClaudeTokens: maxCldTok,
             maxGptRequests: maxGptReq,
             maxGeminiRequests: maxGemReq,
+            maxClaudeRequests: maxCldReq,
             maxGptCosts: maxGptCost,
             maxGeminiCosts: maxGemCost,
+            maxClaudeCosts: maxCldCost,
             dayTokens: dayToks,
             dayRequests: dayReqs,
             dayCosts: dayCosts
         )
 
         out.models = modelMap.values
-            .sorted {
-                if $0.tokens == $1.tokens { return $0.model < $1.model }
-                return $0.tokens > $1.tokens
+            .map { acc -> (acc: ModelAcc, rawModel: String) in
+                (acc, pool.model(for: acc.modelID))
             }
-            .map {
+            .sorted {
+                if $0.acc.tokens == $1.acc.tokens { return $0.rawModel < $1.rawModel }
+                return $0.acc.tokens > $1.acc.tokens
+            }
+            .map { item in
                 AIModelRowData(
-                    id: "\($0.provider.rawValue)::\($0.model)",
-                    provider: $0.provider,
-                    rawModel: $0.model,
-                    displayModel: compactModelDisplayName($0.model),
-                    tokens: $0.tokens,
-                    costUSD: $0.costUSD,
-                    requests: $0.requests
+                    id: "\(item.acc.provider.rawValue)::\(item.rawModel)",
+                    provider: item.acc.provider,
+                    rawModel: item.rawModel,
+                    displayModel: compactModelDisplayName(item.rawModel),
+                    tokens: item.acc.tokens,
+                    costUSD: item.acc.costUSD,
+                    requests: item.acc.requests
                 )
             }
 
@@ -600,10 +756,11 @@ private struct AIDashboardComputed: Sendable {
                 ]
                 var ordered = ranked.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }.map(\.0)
                 if ordered.isEmpty { ordered = [.gemini] }
+                let hostStr = pool.host(for: val.hostID)
                 return AIProjectUsageRow(
-                    id: "\(key.unassignedBucket)|\(key.host ?? "")|\(key.base)",
+                    id: "\(key.unassignedBucket)|\(hostStr ?? "")|\(key.base)",
                     name: val.name,
-                    host: val.host,
+                    host: hostStr,
                     providers: ordered,
                     gptTokens: val.gptTokens,
                     geminiTokens: val.geminiTokens,
@@ -612,8 +769,8 @@ private struct AIDashboardComputed: Sendable {
                     geminiCostUSD: val.geminiCostUSD,
                     claudeCostUSD: val.claudeCostUSD,
                     requests: val.requests,
-                    firstActiveAt: val.firstActiveAt,
-                    lastActiveAt: val.lastActiveAt,
+                    firstActiveAt: Date(timeIntervalSince1970: val.firstActiveEpoch),
+                    lastActiveAt: Date(timeIntervalSince1970: val.lastActiveEpoch),
                     daily: val.daily
                 )
             }
@@ -627,7 +784,7 @@ private struct AIDashboardComputed: Sendable {
             s = String(s[s.index(after: slash)...])
         }
         let lower = s.lowercased()
-        for prefix in ["gemini-", "gpt-", "codex-"] {
+        for prefix in ["gemini-", "gpt-", "codex-", "claude-"] {
             if lower.hasPrefix(prefix) && s.count > prefix.count {
                 s = String(s.dropFirst(prefix.count))
                 break
@@ -668,16 +825,19 @@ struct AIDashboardView: View {
     @State private var computeTask: Task<Void, Never>? = nil
 
     private var recomputeKey: String {
-        "\(engine.lastUpdated.timeIntervalSince1970)|\(engine.timeRange.rawValue)|\(engine.providerFilter.rawValue)|\(engine.customProjectNames.count)"
+        let namesSig = engine.customProjectNames.isEmpty
+            ? ""
+            : engine.customProjectNames.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ";")
+        return "\(engine.dashboardDataRevision)|\(engine.timeRange.rawValue)|\(engine.providerFilter.rawValue)|\(namesSig)"
     }
 
-    private func blendedAccent(gpt: Double, gemini: Double) -> Color {
+    private func blendedAccent(gpt: Double, gemini: Double, claude: Double = 0) -> Color {
         switch engine.providerFilter {
         case .gpt: return theme.emerald
         case .gemini: return theme.violet
         case .claude: return theme.amber
         case .all:
-            return AIProviderBlend.mixColor(gpt: gpt, gemini: gemini, isDark: theme.isDark, defaultFilter: .all)
+            return AIProviderBlend.mixColor(gpt: gpt, gemini: gemini, claude: claude, isDark: theme.isDark, defaultFilter: .all)
         }
     }
 
@@ -742,20 +902,20 @@ struct AIDashboardView: View {
 
     private func scheduleRecompute(immediateIfSmall: Bool = false) {
         computeTask?.cancel()
-        let rangeRecords = engine.filteredRecords
+        let batches = engine.dashboardBatches
+        let totalCount = engine.dashboardRecordCount
         let pFilter = engine.providerFilter
-        let providerRecords = pFilter == .all
-            ? engine.allRecords
-            : engine.allRecords.filter { pFilter.includes($0.provider) }
         let tRange = engine.timeRange
+        let remoteStarts = tRange == .today ? engine.remoteRollingStartEpochs : [:]
         let customNames = engine.customProjectNames
 
-        if immediateIfSmall && engine.allRecords.count <= 30_000 {
+        if (immediateIfSmall && totalCount <= 30_000) || (computed.requestCount == 0 && totalCount > 0) {
             computed = autoreleasepool {
                 AIDashboardComputed.compute(
-                    rangeRecords: rangeRecords,
-                    allProviderRecords: providerRecords,
+                    batches: batches,
                     timeRange: tRange,
+                    providerFilter: pFilter,
+                    remoteStartEpochs: remoteStarts,
                     customNames: customNames
                 )
             }
@@ -766,9 +926,10 @@ struct AIDashboardView: View {
             let result = await Task.detached(priority: .userInitiated) {
                 autoreleasepool {
                     AIDashboardComputed.compute(
-                        rangeRecords: rangeRecords,
-                        allProviderRecords: providerRecords,
+                        batches: batches,
                         timeRange: tRange,
+                        providerFilter: pFilter,
+                        remoteStartEpochs: remoteStarts,
                         customNames: customNames
                     )
                 }
@@ -840,7 +1001,11 @@ struct AIDashboardView: View {
 
     private func requestsKPICard(data: AIDashboardComputed) -> some View {
         let tpsText = AIFormatters.tps(data.avgTPS)
-        let cardAccent = blendedAccent(gpt: Double(data.gptRequests), gemini: Double(data.geminiRequests))
+        let cardAccent = blendedAccent(
+            gpt: Double(data.gptRequests),
+            gemini: Double(data.geminiRequests),
+            claude: Double(data.claudeRequests)
+        )
         return aiCard {
             HStack(spacing: 4) {
                 Text("请求数")
@@ -907,7 +1072,8 @@ struct AIDashboardView: View {
             : 0
         let gptTok = Double(data.gptInputTokens + data.gptOutputTokens)
         let gemTok = Double(data.geminiInputTokens + data.geminiOutputTokens)
-        let cardAccent = blendedAccent(gpt: gptTok, gemini: gemTok)
+        let cldTok = Double(data.claudeInputTokens + data.claudeOutputTokens)
+        let cardAccent = blendedAccent(gpt: gptTok, gemini: gemTok, claude: cldTok)
 
         return aiCard {
             HStack(spacing: 4) {
@@ -955,7 +1121,7 @@ struct AIDashboardView: View {
     private func costKPICard(data: AIDashboardComputed) -> some View {
         let avgReqCost = data.requestCount > 0 ? data.estimatedCostUSD / Double(data.requestCount) : 0
         let hasSavings = data.cacheSavedUSD >= 0.01
-        let cardAccent = blendedAccent(gpt: data.gptCostUSD, gemini: data.geminiCostUSD)
+        let cardAccent = blendedAccent(gpt: data.gptCostUSD, gemini: data.geminiCostUSD, claude: data.claudeCostUSD)
 
         return aiCard {
             HStack(spacing: 4) {
@@ -1010,11 +1176,11 @@ struct AIDashboardView: View {
 
     private func heatmapCardSection(data: AIDashboardComputed) -> some View {
         let hm = data.heatmap
-        let (activeMax, activeGptMax, activeGemMax): (Double, Double, Double) = {
+        let (activeMax, activeGptMax, activeGemMax, activeCldMax): (Double, Double, Double, Double) = {
             switch heatmapMetric {
-            case 0: return (hm.maxTokens, hm.maxGptTokens, hm.maxGeminiTokens)
-            case 1: return (hm.maxRequests, hm.maxGptRequests, hm.maxGeminiRequests)
-            default: return (hm.maxCosts, hm.maxGptCosts, hm.maxGeminiCosts)
+            case 0: return (hm.maxTokens, hm.maxGptTokens, hm.maxGeminiTokens, hm.maxClaudeTokens)
+            case 1: return (hm.maxRequests, hm.maxGptRequests, hm.maxGeminiRequests, hm.maxClaudeRequests)
+            default: return (hm.maxCosts, hm.maxGptCosts, hm.maxGeminiCosts, hm.maxClaudeCosts)
             }
         }()
         let totalDays = hm.dayLabels.count
@@ -1028,7 +1194,7 @@ struct AIDashboardView: View {
                 if let cell = hoveredCell,
                    cell.day >= 0, cell.day < totalDays,
                    cell.slot >= 0, cell.slot < 6 {
-                    let pair = hm.cells[cell.day][cell.slot].pair(for: heatmapMetric)
+                    let pair = hm.cell(day: cell.day, slot: cell.slot).pair(for: heatmapMetric)
                     let hdrColor = Color(
                         nsColor: AIProviderBlend.heatmapCellNSColor(
                             gpt: pair.gpt,
@@ -1052,6 +1218,7 @@ struct AIDashboardView: View {
                         nsColor: AIProviderBlend.heatmapCellNSColor(
                             gpt: dTok.gpt,
                             gemini: dTok.gemini,
+                            claude: dTok.claude,
                             isDark: theme.isDark,
                             filter: engine.providerFilter
                         )
@@ -1088,11 +1255,12 @@ struct AIDashboardView: View {
 
             NativeHeatmapScrollView(
                 dayLabels: hm.dayLabels,
-                cells: hm.cells,
+                flatCells: hm.flatCells,
                 metric: heatmapMetric,
                 maxValue: activeMax,
                 maxGptValue: activeGptMax,
                 maxGeminiValue: activeGemMax,
+                maxClaudeValue: activeCldMax,
                 providerFilter: engine.providerFilter,
                 hoveredCell: $hoveredCell,
                 selectedDay: $selectedHeatmapDay,
@@ -1498,6 +1666,7 @@ private struct ProjectUsageRowView: View {
                             color = AIProviderBlend.mixColor(
                                 gpt: Double(d.gptTokens),
                                 gemini: Double(d.geminiTokens),
+                                claude: Double(d.claudeTokens),
                                 isDark: theme.isDark,
                                 defaultFilter: .all
                             )
@@ -1533,11 +1702,12 @@ private final class HeatmapScrollContainerView: NSScrollView {
 
 private struct NativeHeatmapScrollView: NSViewRepresentable {
     let dayLabels: [String]
-    let cells: [[HeatmapCellMetrics]]
+    let flatCells: [HeatmapCellMetrics]
     let metric: Int
     let maxValue: Double
     let maxGptValue: Double
     let maxGeminiValue: Double
+    let maxClaudeValue: Double
     let providerFilter: ProviderFilter
     @Binding var hoveredCell: (day: Int, slot: Int)?
     @Binding var selectedDay: Int?
@@ -1552,6 +1722,7 @@ private struct NativeHeatmapScrollView: NSViewRepresentable {
         sv.borderType = .noBorder
 
         let doc = HeatmapDocumentNSView()
+        doc.layerContentsRedrawPolicy = .duringViewResize
         sv.documentView = doc
         sv.onViewportResized = { [weak sv, weak doc] newSize in
             guard let sv, let doc else { return }
@@ -1582,11 +1753,12 @@ private struct NativeHeatmapScrollView: NSViewRepresentable {
 
         doc.apply(
             dayLabels: dayLabels,
-            cells: cells,
+            flatCells: flatCells,
             metric: metric,
             maxValue: maxValue,
             maxGptValue: maxGptValue,
             maxGeminiValue: maxGeminiValue,
+            maxClaudeValue: maxClaudeValue,
             providerFilter: providerFilter,
             hoveredCell: hoveredCell,
             selectedDay: selectedDay,
@@ -1630,11 +1802,12 @@ private final class HeatmapDocumentNSView: NSView {
     var onSelectDay: ((Int) -> Void)?
 
     private var dayLabels: [String] = []
-    private var cells: [[HeatmapCellMetrics]] = []
+    private var flatCells: [HeatmapCellMetrics] = []
     private var metric: Int = 0
     private var maxValue: Double = 1
     private var maxGptValue: Double = 1
     private var maxGeminiValue: Double = 1
+    private var maxClaudeValue: Double = 1
     private var providerFilter: ProviderFilter = .all
     private var hoveredCell: (day: Int, slot: Int)? = nil
     private var selectedDay: Int? = nil
@@ -1671,11 +1844,12 @@ private final class HeatmapDocumentNSView: NSView {
 
     func apply(
         dayLabels: [String],
-        cells: [[HeatmapCellMetrics]],
+        flatCells: [HeatmapCellMetrics],
         metric: Int,
         maxValue: Double,
         maxGptValue: Double,
         maxGeminiValue: Double,
+        maxClaudeValue: Double,
         providerFilter: ProviderFilter,
         hoveredCell: (day: Int, slot: Int)?,
         selectedDay: Int?,
@@ -1683,11 +1857,12 @@ private final class HeatmapDocumentNSView: NSView {
         viewportSize: NSSize
     ) {
         self.dayLabels = dayLabels
-        self.cells = cells
+        self.flatCells = flatCells
         self.metric = metric
         self.maxValue = max(1e-6, maxValue)
         self.maxGptValue = max(1e-6, maxGptValue)
         self.maxGeminiValue = max(1e-6, maxGeminiValue)
+        self.maxClaudeValue = max(1e-6, maxClaudeValue)
         self.providerFilter = providerFilter
         self.hoveredCell = hoveredCell
         self.selectedDay = selectedDay
@@ -1718,7 +1893,7 @@ private final class HeatmapDocumentNSView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let days = dayLabels.count
-        guard days > 0, cells.count == days, let cg = NSGraphicsContext.current?.cgContext else { return }
+        guard days > 0, flatCells.count == days * 6, let cg = NSGraphicsContext.current?.cgContext else { return }
 
         let stepX = cellW + colSpacing
         let stepY = cellH + rowSpacing
@@ -1747,7 +1922,7 @@ private final class HeatmapDocumentNSView: NSView {
                 let y = CGFloat(slot) * stepY
                 let rect = CGRect(x: x, y: y, width: cellW, height: cellH)
                 let path = CGPath(roundedRect: rect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
-                let pair = cells[day][slot].pair(for: metric)
+                let pair = flatCells[day * 6 + slot].pair(for: metric)
                 let val = pair.total
 
                 cg.setFillColor(emptyFill.cgColor)
@@ -1766,7 +1941,8 @@ private final class HeatmapDocumentNSView: NSView {
                     if providerFilter == .all {
                         let gRel = pair.gpt / maxGptValue
                         let mRel = pair.gemini / maxGeminiValue
-                        relIntensity = min(1.0, max(val / maxValue, max(gRel * 0.88, mRel * 0.90)))
+                        let cRel = pair.claude / maxClaudeValue
+                        relIntensity = min(1.0, max(val / maxValue, max(gRel * 0.88, max(mRel * 0.90, cRel * 0.90))))
                     } else {
                         relIntensity = min(1.0, val / maxValue)
                     }
@@ -1797,7 +1973,8 @@ private final class HeatmapDocumentNSView: NSView {
                 }
             }
 
-            if showTick && (day == 0 ? distFromEnd >= 4 : true) {
+            let remToNextTick = distFromEnd % 7
+            if showTick && (day == 0 ? (remToNextTick == 0 || remToNextTick >= 4) : true) {
                 let labelStr = dayLabels[day] as NSString
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: tickFont,
@@ -1850,7 +2027,7 @@ private final class HeatmapDocumentNSView: NSView {
 
     private func hitCell(at loc: NSPoint) -> (day: Int, slot: Int)? {
         let days = dayLabels.count
-        guard days > 0, cells.count == days, loc.y >= 0, loc.y <= gridH else { return nil }
+        guard days > 0, flatCells.count == days * 6, loc.y >= 0, loc.y <= gridH else { return nil }
         let stepX = cellW + colSpacing
         let stepY = cellH + rowSpacing
         let relX = loc.x - horizontalPad
@@ -1871,8 +2048,8 @@ private final class HeatmapDocumentNSView: NSView {
     }
 
     private func showCellTooltip(day: Int, slot: Int) {
-        guard day >= 0, day < dayLabels.count, slot >= 0, slot < 6 else { return }
-        let c = cells[day][slot]
+        guard day >= 0, day < dayLabels.count, slot >= 0, slot < 6, day * 6 + slot < flatCells.count else { return }
+        let c = flatCells[day * 6 + slot]
         let slotStart = slot * 4
         let timeStr = String(format: "%02d:00–%02d:00", slotStart, slotStart + 4)
         let totTok = Int((c.gptTokens + c.geminiTokens + c.claudeTokens).rounded())
@@ -1912,27 +2089,41 @@ private final class HeatmapDocumentNSView: NSView {
                     )
                 )
             case .all:
-                lines.append(TooltipDetailLine("合计: \(AIFormatters.compactUSD(totCost)) · \(AIFormatters.tokens(totTok)) · \(totReq) 次"))
-                lines.append(
-                    TooltipDetailLine(
-                        "GPT: \(AIFormatters.compactUSD(c.gptCost)) · \(AIFormatters.tokens(Int(c.gptTokens.rounded()))) · \(Int(c.gptRequests.rounded())) 次",
-                        color: gColor
-                    )
-                )
-                lines.append(
-                    TooltipDetailLine(
-                        "Gemini: \(AIFormatters.compactUSD(c.geminiCost)) · \(AIFormatters.tokens(Int(c.geminiTokens.rounded()))) · \(Int(c.geminiRequests.rounded())) 次",
-                        color: mColor
-                    )
-                )
-                if c.claudeTokens > 0 || c.claudeRequests > 0 {
-                    lines.append(
+                var providerLines: [TooltipDetailLine] = []
+                let gptTok = Int(c.gptTokens.rounded())
+                let gptReq = Int(c.gptRequests.rounded())
+                if gptTok > 0 || gptReq > 0 || c.gptCost > 0 {
+                    providerLines.append(
                         TooltipDetailLine(
-                            "Claude: \(AIFormatters.compactUSD(c.claudeCost)) · \(AIFormatters.tokens(Int(c.claudeTokens.rounded()))) · \(Int(c.claudeRequests.rounded())) 次",
+                            "GPT: \(AIFormatters.compactUSD(c.gptCost)) · \(AIFormatters.tokens(gptTok)) · \(gptReq) 次",
+                            color: gColor
+                        )
+                    )
+                }
+                let gemTok = Int(c.geminiTokens.rounded())
+                let gemReq = Int(c.geminiRequests.rounded())
+                if gemTok > 0 || gemReq > 0 || c.geminiCost > 0 {
+                    providerLines.append(
+                        TooltipDetailLine(
+                            "Gemini: \(AIFormatters.compactUSD(c.geminiCost)) · \(AIFormatters.tokens(gemTok)) · \(gemReq) 次",
+                            color: mColor
+                        )
+                    )
+                }
+                let cldTok = Int(c.claudeTokens.rounded())
+                let cldReq = Int(c.claudeRequests.rounded())
+                if cldTok > 0 || cldReq > 0 || c.claudeCost > 0 {
+                    providerLines.append(
+                        TooltipDetailLine(
+                            "Claude: \(AIFormatters.compactUSD(c.claudeCost)) · \(AIFormatters.tokens(cldTok)) · \(cldReq) 次",
                             color: cColor
                         )
                     )
                 }
+                if providerLines.count > 1 {
+                    lines.append(TooltipDetailLine("合计: \(AIFormatters.compactUSD(totCost)) · \(AIFormatters.tokens(totTok)) · \(totReq) 次"))
+                }
+                lines.append(contentsOf: providerLines)
             }
         }
         FloatingTooltip.shared.showLines(lines, ownerID: "ai.heatmap", isDark: isDark)
@@ -1972,7 +2163,13 @@ private struct AISegmentPill: View {
         .buttonStyle(PulsePressButtonStyle())
         .onHover { hovering in
             isHovered = hovering
-            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                NSCursor.arrow.set()
+            }
         }
     }
 }
@@ -2018,7 +2215,7 @@ private struct AIToolbarIconButton: View {
             case .active:
                 if !isHovered {
                     isHovered = true
-                    NSCursor.pointingHand.push()
+                    NSCursor.pointingHand.set()
                 }
                 FloatingTooltip.shared.show(
                     tooltip,
@@ -2029,10 +2226,17 @@ private struct AIToolbarIconButton: View {
             case .ended:
                 if isHovered {
                     isHovered = false
-                    NSCursor.pop()
+                    NSCursor.arrow.set()
                 }
                 FloatingTooltip.shared.hide(ownerID: "ai.toolbar.ssh")
             }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                NSCursor.arrow.set()
+            }
+            FloatingTooltip.shared.hide(ownerID: "ai.toolbar.ssh")
         }
     }
 }
@@ -2063,7 +2267,7 @@ private struct RemoteServersCard: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(theme.text)
                     let enabledCount = remotes.statuses.filter(\.enabled).count
-                    Text("已启用 \(enabledCount) / \(remotes.statuses.count) 台 · 自动聚合远端 GPT 与 Gemini 用量")
+                    Text("已启用 \(enabledCount) / \(remotes.statuses.count) 台 · 自动聚合远端模型用量")
                         .font(.system(size: 9))
                         .foregroundStyle(theme.text3)
                 }
@@ -2203,7 +2407,13 @@ private struct RemoteHostRow: View {
         .buttonStyle(PulsePressButtonStyle())
         .onHover { hovering in
             isHovered = hovering
-            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                NSCursor.arrow.set()
+            }
         }
     }
 }
@@ -2311,7 +2521,7 @@ private struct BlendedAreaSpark: View {
                 case .claude: bucketColor = theme.amber
                 case .all:
                     bucketColor = v.total > 0
-                        ? AIProviderBlend.mixColor(gpt: v.gpt, gemini: v.gemini, isDark: theme.isDark, defaultFilter: .all)
+                        ? AIProviderBlend.mixColor(gpt: v.gpt, gemini: v.gemini, claude: v.claude, isDark: theme.isDark, defaultFilter: .all)
                         : fallbackColor
                 }
                 stops.append(Gradient.Stop(color: bucketColor, location: CGFloat(i) / CGFloat(count - 1)))

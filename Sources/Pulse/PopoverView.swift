@@ -1057,52 +1057,57 @@ private struct NetworkCardSection: View {
 
     var body: some View {
         CardContainer(highlighted: isCardHovered, theme: theme) {
-            HStack(alignment: .center, spacing: 4) {
+            HStack(alignment: .center, spacing: 3) {
                 Button(action: onOpenNetwork) {
-                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 2.5) {
                         CardTitle(icon: "network", title: "网络", tint: theme.sky, theme: theme)
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(isCardHovered ? theme.sky : theme.text3)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
                 // Connectivity ping pill
                 if let ok = network.pingReachable {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 2.5) {
                         Circle()
                             .fill(pingColor)
-                            .frame(width: 5, height: 5)
+                            .frame(width: 4.5, height: 4.5)
                         Text(ok ? "\(network.pingMs ?? 0)ms" : "离线")
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(.system(size: 8.2, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(pingColor)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 5)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 4.5)
                     .padding(.vertical, 1.5)
                     .background(pingColor.opacity(0.12), in: Capsule())
                 }
 
-                Spacer(minLength: 2)
+                Spacer(minLength: 1)
 
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     Button(action: copyActiveIP) {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 2.5) {
                             Text(didCopyIP ? "已复制" : displayedIP)
-                                .font(.system(size: 9, weight: .medium))
+                                .font(.system(size: 8.6, weight: .medium))
                                 .monospacedDigit()
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.78)
                             Image(systemName: didCopyIP ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 8, weight: .semibold))
+                                .font(.system(size: 7.5, weight: .semibold))
                         }
                         .foregroundStyle(didCopyIP ? theme.emerald : (isIPHovered ? theme.sky : theme.text2))
-                        .padding(.horizontal, 5.5)
+                        .padding(.horizontal, 4.5)
                         .padding(.vertical, 2)
                         .background(theme.surface2, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .layoutPriority(1)
                     .onContinuousHover { phase in
                         switch phase {
                         case .active:
@@ -1122,13 +1127,14 @@ private struct NetworkCardSection: View {
 
                     Button(action: toggleIPMode) {
                         Text(showPublicIP ? "公" : "内")
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(.system(size: 8.2, weight: .semibold))
                             .foregroundStyle(showPublicIP ? theme.sky : theme.text3)
-                            .padding(.horizontal, 4.5)
+                            .padding(.horizontal, 4)
                             .padding(.vertical, 2)
                             .background(showPublicIP ? theme.sky.opacity(0.14) : theme.surface2, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                     .help(showPublicIP ? "当前显示公网 IP · 点击切回内网 IP" : "当前显示内网 IP · 点击查看公网 IP")
                 }
             }
@@ -2024,7 +2030,13 @@ struct PulseTabButton: View {
         .buttonStyle(PulsePressButtonStyle())
         .onHover { hovering in
             isHovered = hovering
-            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                NSCursor.arrow.set()
+            }
         }
     }
 }
@@ -2064,7 +2076,13 @@ struct PulseSegmentButton: View {
         .buttonStyle(PulsePressButtonStyle())
         .onHover { hovering in
             isHovered = hovering
-            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                NSCursor.arrow.set()
+            }
         }
     }
 }

@@ -104,7 +104,7 @@ def initial(sid, model, modified):
                 detail="", rows=[], line=0)
 
 
-def tail(path, make, consume):
+def tail(path, make, consume, fast_skip=None):
     """Commit only newline-terminated bytes. Recover from rotation and rewrites."""
     global dirty
     key = str(path)
@@ -130,6 +130,8 @@ def tail(path, make, consume):
                 break
             offset += len(line)
             s["line"] += 1
+            if fast_skip is not None and fast_skip(s, line[:384], stat.st_mtime):
+                continue
             try:
                 event = json.loads(line)
             except (ValueError, UnicodeError):
@@ -169,7 +171,7 @@ def database(path, query):
 
 
 # Internal row: id, model, timestamp, input, cached, output, reasoning, duration, TPS, project.
-def emit(s, provider, app, title, updated, status, detail):
+def emit(s, provider, app, title, updated, status, detail, emit_session=True):
     total = 0
     latest = None
     for row in s["rows"]:
@@ -179,10 +181,12 @@ def emit(s, provider, app, title, updated, status, detail):
         total += inp + out
         if tps is not None:
             latest = tps
-        records.append([rid, provider, app, model, ts, inp, cached, out, reasoning, duration,
+        row_prov = "C" if (provider == "M" and "claude" in str(model).lower()) else provider
+        records.append([rid, row_prov, app, model, ts, inp, cached, out, reasoning, duration,
                         tps, s["id"], title, *(proj or s["project"])])
-    if total or status != "idle" or provider == "G":
-        sessions.append([s["id"], provider, app, title, s["model"], status, detail,
+    if emit_session and (total or status != "idle" or provider == "G"):
+        sess_prov = "C" if (provider == "M" and "claude" in str(s["model"]).lower()) else provider
+        sessions.append([s["id"], sess_prov, app, title, s["model"], status, detail,
                          updated, total, latest, *s["project"]])
 
 
@@ -377,15 +381,54 @@ def claude(s, event, modified):
         s["rows"].append(row)
 
 
+def extract_head_ts(head, key_bytes):
+    pos = head.find(key_bytes)
+    if pos < 0:
+        return None
+    i = pos + len(key_bytes)
+    n = len(head)
+    while i < n and head[i] in (32, 9):
+        i += 1
+    if i >= n or head[i] != 34:
+        return None
+    i += 1
+    end = head.find(b'"', i)
+    if end <= i:
+        return None
+    try:
+        return timestamp(head[i:end].decode("ascii"))
+    except UnicodeError:
+        return None
+
+
+def codex_fast_skip(s, head, modified):
+    if (b'"response_item"' in head or b'"compacted"' in head or b'"world_state"' in head or
+            b'"item_completed"' in head or b'"thread_settings_applied"' in head):
+        s["at"] = extract_head_ts(head, b'"timestamp":') or modified
+        return True
+    return False
+
+
 def summaries(db):
     cols = {r[1] for r in db.execute("pragma table_info(conversation_summaries)")}
     if "conversation_id" not in cols:
-        return {}
-    extras = [k if k in cols else "''" for k in ("workspace_uris", "project_id")]
+        return {"rows": {}, "parents": {}}
+    parents = {}
+    if db.execute("select 1 from sqlite_master where type='table' and name='conversation_parents'").fetchone():
+        pcols = {r[1] for r in db.execute("pragma table_info(conversation_parents)")}
+        ccol = "conversation_id" if "conversation_id" in pcols else ("child_conversation_id" if "child_conversation_id" in pcols else "")
+        pcol = "parent_id" if "parent_id" in pcols else ("parent_conversation_id" if "parent_conversation_id" in pcols else "")
+        if ccol and pcol:
+            for child, parent in db.execute("select %s,%s from conversation_parents" % (ccol, pcol)):
+                if child and parent:
+                    parents[child] = parent
+    extras = [k if k in cols else "''" for k in ("workspace_uris", "project_id", "parent_conversation_id")]
     busy = "not_fully_idle" if "not_fully_idle" in cols else "0"
     sql = "select conversation_id,title,status,last_modified_time," + ",".join([busy] + extras)
     rows, folders = {}, {}
-    for cid, title, status, modified, busy, raw, pid in db.execute(sql + " from conversation_summaries"):
+    for cid, title, status, modified, busy, raw, pid, inline_parent in db.execute(sql + " from conversation_summaries"):
+        if cid and inline_parent and cid not in parents:
+            parents[cid] = inline_parent
         ts = timestamp(modified)
         if not cid or not ts or ts <= 1000000000:
             continue
@@ -407,8 +450,8 @@ def summaries(db):
             if not row[4][0]:
                 row[4] = ["antigravity-project://outside-of-project", "独立对话"]
         elif pid != "default-cli-project":
-            row[4] = ["antigravity-project://" + pid, folders.get(pid, "Antigravity 项目 · " + pid[:6])]
-    return rows
+            row[4] = [row[4][0] or ("antigravity-project://" + pid), folders.get(pid, "Antigravity 项目 · " + pid[:6])]
+    return {"rows": rows, "parents": parents}
 
 
 def feedback(call):
@@ -500,11 +543,26 @@ def unchanged():
     sys.exit(0)
 
 
+def antigravity_fast_skip(s, head, modified):
+    if b'"PLANNER_RESPONSE"' in head[:280]:
+        return False
+    ts = extract_head_ts(head, b'"created_at":')
+    if s.pop("pending", False) and ts:
+        last = s["rows"][-1]
+        dt = ts - last[2]
+        if .2 <= dt <= 180 and last[5]:
+            rate = last[5] / dt
+            last[7:9] = [dt, rate if .5 <= rate <= 1500 else None]
+    s["at"] = ts or modified
+    s["steps"] = s.get("steps", 0) + 1
+    return True
+
+
 def collect():
     for path in codex_files:
         def make(ts):
             return dict(initial("codex::" + path.name, "gpt", ts), indices={}, timings={}, unmatched={}, turn="initial", anonymous=True)
-        s = tail(path, make, codex)
+        s = tail(path, make, codex, codex_fast_skip)
         title = threads.get(s["id"][7:], [""])[0] or (s["project"][1] if s["project"][0] else "Codex 会话")
         status, detail = s["state"], s["detail"]
         age = NOW - s["at"]
@@ -531,28 +589,55 @@ def collect():
         emit(s, "C", "Claude Code", label(title, "Claude Code 对话"), s["at"], status, detail)
 
     for app, db, paths in agy_sources:
-        rows = database(db, summaries)
+        db_snap = database(db, summaries)
+        if isinstance(db_snap, dict) and "rows" in db_snap:
+            rows, parents = db_snap["rows"], db_snap.get("parents", {})
+        else:
+            rows, parents = db_snap, {}
+
+        def root_row(cid):
+            if cid in rows:
+                return rows[cid]
+            cur, depth = cid, 0
+            while cur in parents and depth < 8:
+                parent = parents[cur]
+                if parent in rows:
+                    return rows[parent]
+                cur = parent
+                depth += 1
+            return None
+
         for cid in rows.keys() | paths.keys():
-            title, status, updated, busy, proj = rows.get(cid, ["Antigravity 对话", "", 0, False, UNKNOWN])
+            is_subagent = cid in parents
+            direct = rows.get(cid)
+            inherited = root_row(cid) if is_subagent else direct
+            title, status, updated, busy, proj = direct or ["Antigravity 对话", "", 0, False, UNKNOWN]
+            if inherited and inherited[4][0]:
+                proj = inherited[4]
+            elif not proj[0]:
+                proj = ["antigravity-project://outside-of-project", "独立对话"]
             def make(ts):
                 return initial(app + "::" + cid, "gemini", ts)
-            s = tail(paths[cid], make, antigravity) if cid in paths else make(0)
+            s = tail(paths[cid], make, antigravity, antigravity_fast_skip) if cid in paths else make(0)
             updated = max(updated, s["at"])
             age = NOW - updated
             detail = ""
-            if status != "CASCADE_RUN_STATUS_IDLE" or busy:
+            unlisted_active = (direct is None and cid in paths and age < 45)
+            if status == "CASCADE_RUN_STATUS_RUNNING" or busy:
                 expires_at(updated + 1800)
+            elif unlisted_active:
+                expires_at(updated + 45)
             if status == "CASCADE_RUN_STATUS_IDLE" and not busy:
                 activity = "completed"
-            elif age >= 1800:
+            elif (status == "CASCADE_RUN_STATUS_RUNNING" or busy) and age >= 1800:
                 activity, detail = "stalled", 0
-            elif "WAITING" in status or "PENDING" in status or s["detail"]:
+            elif ("WAITING" in status or "PENDING" in status or s["detail"]) and age < 1800:
                 activity, detail = "needsAction", s["detail"] or "等待你确认或操作"
-            elif status == "CASCADE_RUN_STATUS_RUNNING" or cid in paths:
+            elif (status == "CASCADE_RUN_STATUS_RUNNING" and age < 1800) or unlisted_active:
                 activity, detail = "running", "运行中"
             else:
-                activity = "idle"
-            emit(dict(s, project=proj), "M", app, title, updated, activity, detail)
+                activity = "completed" if direct is not None else "idle"
+            emit(dict(s, project=proj), "M", app, title, updated, activity, detail, emit_session=(not is_subagent))
 
 
 def aggregate(rows):
